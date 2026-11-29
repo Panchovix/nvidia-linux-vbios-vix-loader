@@ -48,6 +48,7 @@ Corporation.
 | Fedora 43, GRUB/BLS, dracut, DNF5, NVIDIA 615.x or 620.70.06 open kernel modules installed with the `.run` installer | **Supported**: used on real hardware |
 | RHEL family, Debian/Ubuntu, Arch/CachyOS/EndeavourOS, systemd-boot, UKI, Secure Boot (all with the `.run` driver) | **Experimental**: users report it working on Ubuntu, Kubuntu, Debian, CachyOS and Arch Linux; the maintainer only uses Fedora |
 | NVIDIA drivers from a package manager (RPM Fusion, NVIDIA repos, apt, pacman), open kernel modules 615+ | **Experimental**: a user reports it working on Ubuntu 26.04 with apt, with the source registered by hand; the automatic download after a driver upgrade has synthetic tests only |
+| NixOS with NVIDIA 615+ open kernel modules, through the [NixOS module](#nixos) instead of `nvbios system` | **Experimental**: evaluated and built in a container with nixos-unstable (620.73.04) and with NixOS 26.05 plus `mkDriver`; not yet booted on hardware |
 | rpm-ostree, proprietary NVIDIA kernel modules, drivers older than 615 | Not supported |
 
 After a package-manager driver upgrade the loader downloads the matching tag from github.com/NVIDIA/open-gpu-kernel-modules
@@ -109,6 +110,84 @@ configurations fail before publication. Rebuild through the updated loader: an
 old module with the original 1024-byte limit cannot load the expanded values.
 Support above eight GPUs has offline tests; a 17- or 32-GPU hardware boot has not
 yet been verified.
+
+## NixOS
+
+`nvbios system` and the window refuse NixOS. Their boot entries, initramfs, hooks and units are what NixOS already
+generates on every `nixos-rebuild`, so on NixOS use the module in `packaging/nixos` and skip the rest of this
+guide. It builds NVIDIA's open kernel modules with the override patch (the same patcher `nvbios system` uses),
+installs each payload as firmware and sets the driver options. NixOS rebuilds the modules after kernel and driver
+updates, and the previous generation stays in the boot menu as the fallback. A driver the patcher does not
+recognise fails the build instead of booting without the override.
+
+It needs NVIDIA 615 or newer with `hardware.nvidia.open = true`. nixos-unstable ships 620.73.04 as
+`nvidiaPackages.stable` and 615.78.08 as `new_feature`. NixOS 26.05 ships only 595, whose GSP firmware has no
+override (see the end of this section).
+
+With flakes, add the input and the module:
+
+```nix
+inputs.vix-loader.url = "github:Panchovix/nvidia-linux-vbios-vix-loader";
+# in nixpkgs.lib.nixosSystem { modules = [ ... ]; }
+vix-loader.nixosModules.default
+```
+
+Without flakes, import it in `configuration.nix` (replace `main` with a commit to pin it):
+
+```nix
+imports = [
+  "${builtins.fetchTarball "https://github.com/Panchovix/nvidia-linux-vbios-vix-loader/archive/main.tar.gz"}/packaging/nixos/module.nix"
+];
+```
+
+Then configure one entry per GPU:
+
+```nix
+hardware.nvidia.open = true;
+services.xserver.videoDrivers = [ "nvidia" ];
+hardware.nvidiaVbiosOverride = {
+  enable = true;
+  # driverPackage = config.boot.kernelPackages.nvidiaPackages.latest;
+  devices = [
+    { pci = "0000:01:00.0"; payload = ./gpu0.bin; size = 1961983; }
+  ];
+};
+```
+
+- `pci`: the address from `lspci -D -d 10de:` or `nvidia-smi --query-gpu=pci.bus_id --format=csv`.
+- `payload`: the `<name>-loader.bin` that Vix Editor saves next to an edited copy, or the output of
+  `nvbios normalize`. Ampere and Ada need the relocated payloads described above. In a flake the file must be
+  tracked by git.
+- `size`: `stat -c %s gpu0.bin`. The build checks each payload with the same rules as `nvbios system prepare`
+  (one legacy image, checksum, the 512 KiB GSP limit of Turing, Ampere and Ada) and prints the right size when it
+  differs. The driver checks at boot that the payload is for the GPU at that address.
+- The module sets `hardware.nvidia.package`. Choose the driver with `hardware.nvidia.branch` or `driverPackage`
+  instead, and remove `hardware.nvidia.package` from your configuration. Patches already on its `open` are kept,
+  so a P2P build goes in `driverPackage`:
+
+  ```nix
+  hardware.nvidiaVbiosOverride.driverPackage = let base = config.boot.kernelPackages.nvidiaPackages.stable; in
+    base // { open = base.open.overrideAttrs (old: { patches = (old.patches or [ ]) ++ [ ./p2p.patch ]; }); };
+  ```
+
+Apply it with `sudo nixos-rebuild boot` and reboot. `journalctl -k -b | grep vbios_override` shows a `selected`
+line per GPU, and the edited values show up in `nvidia-smi -q -d POWER`. If the computer or a GPU misbehaves, boot
+the previous generation from the boot menu and set `enable = false`. To change a payload, replace the file and
+rebuild.
+
+On NixOS 26.05, build a 615+ driver with `mkDriver`, using the hashes from nixos-unstable's
+`pkgs/os-specific/linux/nvidia-x11/default.nix`:
+
+```nix
+hardware.nvidiaVbiosOverride.driverPackage = config.boot.kernelPackages.nvidiaPackages.mkDriver {
+  version = "620.73.04";
+  sha256_64bit = "sha256-tfLi1dqENbMlOTBAFbib9+si/grsjNaQW3puip+bjxs=";
+  sha256_aarch64 = "sha256-45QZFS3Hs9hN4tKRrfmripADVpZQqksB7pAEZaS+XkA=";
+  openSha256 = "sha256-+GPU2bXC/QWZTt0eH3dTvI0bMAta1GCdU2WFI4E4LWE=";
+  settingsSha256 = "sha256-Wrv0F7Eo9X/0Xv5DclI9aIe3FcRtbu9okQJuWBjL8es=";
+  persistencedSha256 = "sha256-QOndl1q7veD5aB6AfEe0/K2QHR8+ftLsei/aQrUCN3Q=";
+};
+```
 
 ## What you need
 
