@@ -64,7 +64,7 @@ NVIDIA build; it boots without the override. If there is none, the previous entr
 
 Tested working on: RTX PRO 6000 Blackwell Max-Q, RTX PRO 6000 Blackwell Workstation Edition, GeForce RTX 5090,
 5080, 5070 Ti, 5070, 5060 Ti and RTX 2000 Ada. It works on Turing, Ampere, Ada and Blackwell GPUs, desktops and
-laptops alike, except Ada laptop GPUs (see below).
+laptops alike (Ada laptop GPUs: see below).
 
 Ada GSP firmware loads at most 512 KiB, counted from the payload's legacy image, so Ada payloads must be relocated
 with Vix Editor:
@@ -73,7 +73,9 @@ with Vix Editor:
 - Other desktop and workstation Ada GPUs, with
   `--representation ada-relocated-v2` (0.1.6 or newer). It works offline on images of the RTX 4090, 4080 (SUPER),
   4070 Ti SUPER, 4070 (SUPER), 4060 Ti, 4060 and RTX 6000/5000/4500/4000 Ada; anything that does not verify is refused.
-- The laptop Ada images tested are refused: four do not fit, and the RTX 4090 Laptop image has no UEFI image.
+- Ada laptop GPUs (GeForce and RTX Ada), with `--representation ada-relocated-v2` (0.1.52 or newer): the
+  tables above the limit go into the unused FWSEC_DBG firmware slot. Experimental: one RTX 4070 Laptop GPU has loaded
+  such a payload through another override tool, and this loader has not loaded one yet.
 
 Ampere GA102–GA107 has the same known **512 KiB GSP load limit**, counted from the
 selected legacy image to the end of the payload. The loader rejects oversized
