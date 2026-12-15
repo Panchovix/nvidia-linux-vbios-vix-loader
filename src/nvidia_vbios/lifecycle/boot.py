@@ -19,6 +19,7 @@ _BACKENDS = {"grub", "systemd-boot", "uki"}
 _BUILDERS = {"dracut", "initramfs-tools", "mkinitcpio"}
 _COMPONENT = re.compile(r"[A-Za-z0-9_.+-]{1,240}")
 _PATH = re.compile(r"/[A-Za-z0-9_./+-]+")
+_GRUB_LOADER_PATH = re.compile(r"/[A-Za-z0-9_./+@-]+")
 # The UKI backend keeps each generation's kernel, microcode and override
 # initramfs copies (the inputs it embeds) here, on the root filesystem, so the
 # ESP only receives the .efi. Older generations keep their recorded ESP paths.
@@ -39,6 +40,12 @@ def entry_identity(value: str, backend: str = "grub") -> str:
 
 def _absolute(value: str, label: str = "boot path") -> str:
     if not isinstance(value, str) or not _PATH.fullmatch(value) or ".." in PurePosixPath(value).parts or "//" in value:
+        raise LifecycleError(f"unsafe {label}")
+    return str(PurePosixPath(value))
+
+
+def _grub_loader_path(value: str, label: str = "GRUB image path") -> str:
+    if not isinstance(value, str) or not _GRUB_LOADER_PATH.fullmatch(value) or ".." in PurePosixPath(value).parts or "//" in value:
         raise LifecycleError(f"unsafe {label}")
     return str(PurePosixPath(value))
 
@@ -395,13 +402,35 @@ class BootAdapter:
                     return True
         return bool(version)
 
-    def _grub_path(self, loader_path: str) -> str:
-        loader_path = _absolute(loader_path, "GRUB image path")
-        names = [loader_path] if loader_path.startswith("/boot/") else ["/boot" + loader_path, loader_path]
-        candidates = [name for name in names if self.path(name, missing=True).is_file()]
-        if len(candidates) != 1:
+    def _grub_resolve(self, loader_path: str) -> tuple[str, str]:
+        loader_path = _grub_loader_path(loader_path, "GRUB image path")
+        pairs: list[tuple[str, str]] = []
+        if "@" not in loader_path:
+            if loader_path.startswith("/boot/"):
+                pairs.append((loader_path, "/boot"))
+            else:
+                pairs.append(("/boot" + loader_path, ""))
+                pairs.append((loader_path, "/boot"))
+        subvol, sep, rest = loader_path.partition("/boot/")
+        if sep and subvol and rest and "@" not in rest:
+            candidate = ("/boot/" + rest, subvol + "/boot")
+            if candidate not in pairs:
+                pairs.append(candidate)
+        if not sep and loader_path.startswith("/@"):
+            _, subvol_name, *rest_parts = PurePosixPath(loader_path).parts
+            if subvol_name == "@boot" and rest_parts:
+                rest = "/".join(rest_parts)
+                if "@" not in rest:
+                    candidate = ("/boot/" + rest, "/" + subvol_name)
+                    if candidate not in pairs:
+                        pairs.append(candidate)
+        matches = [(live, prefix) for live, prefix in pairs if self.path(live, missing=True).is_file()]
+        if len(matches) != 1:
             raise LifecycleError(f"missing or ambiguous GRUB image path: {loader_path}")
-        return candidates[0]
+        return matches[0]
+
+    def _grub_path(self, loader_path: str) -> str:
+        return self._grub_resolve(loader_path)[0]
 
     def _grub_entries(self, kernel: str) -> list[BootEntry]:
         result = []
@@ -427,15 +456,19 @@ class BootAdapter:
             if not re.search(rb"(?m)^\s*linux(?:efi)?\s", stanza.data):
                 continue
             _, linux, _, initrd = _linux_commands(stanza.data, variables)
-            kernel_path = self._grub_path(linux[1])
+            kernel_path, boot_prefix = self._grub_resolve(linux[1])
             if not self._matches_kernel(kernel_path, kernel):
                 continue
-            images = tuple(self._grub_path(name) for name in initrd[1:])
+            resolved_images = [self._grub_resolve(name) for name in initrd[1:]]
+            if any(prefix != boot_prefix for _, prefix in resolved_images):
+                raise LifecycleError("inconsistent GRUB image boot prefix")
+            images = tuple(live for live, _ in resolved_images)
             options = _options(" ".join(shlex.quote(value) for value in linux[2:]))
             hashes = self._hashes((kernel_path, *images))
             result.append(BootEntry(stanza.entry_id, kernel, stanza.title, self.grub_config,
                                     stanza.data, kernel_path, images[-1], images[:-1], options,
-                                    self.backend, {"loader_kernel": linux[1], "fingerprints": hashes, "option_variables": variables}))
+                                    self.backend, {"grub_boot_prefix": boot_prefix, "loader_kernel": linux[1],
+                                                   "fingerprints": hashes, "option_variables": variables}))
         return result
 
     def _type1_entries(self, kernel: str) -> list[BootEntry]:
@@ -615,9 +648,11 @@ class BootAdapter:
         roles = {kernel_path: "kernel", initrd_path: "initramfs", **{name: "supplemental-initrd" for name in supplements}}
         if self.backend == "grub":
             entry_path, identity = f"{self.grub_root}/nvidia-vbios-entries/{managed_id}.cfg", managed_id
-            # Preserve whether the original GRUB root is /boot or /.
-            prefix = "" if entry.metadata["loader_kernel"].startswith("/boot/") else "/boot"
-            loader = lambda name: name[len(prefix):] if prefix else name
+            if "grub_boot_prefix" in entry.metadata:
+                boot_prefix = entry.metadata["grub_boot_prefix"]
+            else:
+                boot_prefix = "/boot" if entry.metadata["loader_kernel"].startswith("/boot/") else ""
+            loader = lambda name: boot_prefix + name.removeprefix("/boot")
         else:
             # A UKI embeds its inputs: no loader path refers to the copies.
             loader = (lambda name: "") if self.backend == "uki" else (lambda name: name[len(boot_root):])

@@ -7,7 +7,7 @@ flash de la tarjeta. Parchea los módulos abiertos del kernel de NVIDIA para que
 tu VBIOS, los compila en una entrada de arranque aparte, los recompila automáticamente tras actualizaciones del kernel y
 mantiene tu entrada normal como respaldo.
 
-Funciona con los drivers NVIDIA 615.x (R615) y con el 620.70.06. Podría dejar de funcionar en un driver futuro si
+Funciona con los drivers NVIDIA 615.x (R615) y 620.x (probado en 620.70.06 y 620.85.02). Podría dejar de funcionar en un driver futuro si
 NVIDIA decide cambiar o quitar el reemplazo, así que después de cada actualización del driver revisa
 `nvbios system status` y un valor editado (por ejemplo los límites de potencia en `nvidia-smi -q -d POWER`).
 
@@ -47,7 +47,7 @@ de NVIDIA Corporation.
 
 | Plataforma | Estado |
 | --- | --- |
-| Fedora 43, GRUB/BLS, dracut, DNF5, módulos abiertos NVIDIA 615.x o 620.70.06 instalados con el instalador `.run` | **Soportado**: usado en hardware real |
+| Fedora 43, GRUB/BLS, dracut, DNF5, módulos abiertos NVIDIA 615.x o 620.x (620.70.06, 620.85.02) instalados con el instalador `.run` | **Soportado**: usado en hardware real |
 | Familia RHEL, Debian/Ubuntu, Arch/CachyOS/EndeavourOS, systemd-boot, UKI, Secure Boot (todos con el driver `.run`) | **Experimental**: usuarios reportan que funciona en Ubuntu, Kubuntu, Debian, CachyOS y Arch Linux; el mantenedor solo usa Fedora |
 | Drivers NVIDIA de un gestor de paquetes (RPM Fusion, repositorios de NVIDIA, apt, pacman), módulos abiertos 615+ | **Experimental**: un usuario reporta que funciona en Ubuntu 26.04 con apt, con el código fuente registrado a mano; la descarga automática tras una actualización del driver solo tiene pruebas sintéticas |
 | NixOS con módulos abiertos NVIDIA 615+, mediante el [módulo de NixOS](#nixos) en vez de `nvbios system` | **Experimental**: evaluado y compilado en un contenedor con nixos-unstable (620.73.04) y con NixOS 26.05 más `mkDriver`; todavía sin arrancar en hardware |
@@ -198,14 +198,18 @@ hardware.nvidiaVbiosOverride.driverPackage = config.boot.kernelPackages.nvidiaPa
 
 ## Qué necesitas
 
-- Un driver NVIDIA 615.x (R615) o 620.70.06 funcionando con los módulos **abiertos**; `nvidia-smi` debe listar tus GPUs.
+- Un driver NVIDIA 615.x (R615) o 620.x (620.70.06, 620.85.02) funcionando con los módulos **abiertos**; `nvidia-smi` debe listar tus GPUs.
 - El código fuente sin parchear de los módulos abiertos para la versión instalada **exacta**, por ejemplo:
-  `git clone --depth 1 --branch 620.70.06 https://github.com/NVIDIA/open-gpu-kernel-modules`
+  `git clone --depth 1 --branch 620.85.02 https://github.com/NVIDIA/open-gpu-kernel-modules`
 - Python 3.11 o superior, los headers del kernel en uso (`kernel-devel` en Fedora), `make`, `dracut`,
-  `grub2-editenv` y `mokutil`. Con DNF5, también `libdnf5-plugin-actions`. Para las correcciones de compilación del
-  DKMS de una distribución (paso 4 de Instalación), también GNU `patch`, que Ubuntu instala junto con `dkms`.
+  `grub2-editenv` y `mokutil` (`mokutil` es obligatorio incluso con Secure Boot desactivado, por ejemplo en instalaciones
+  mínimas de Arch Linux, para poder comprobar el estado de Secure Boot). Los kernels compilados con Clang/LLD/LTO (como
+  CachyOS) también requieren `clang` y `lld` (detectados automáticamente desde la configuración del kernel, igual que
+  DKMS). Con DNF5, también `libdnf5-plugin-actions`. Para las correcciones de compilación del DKMS de una distribución
+  (paso 4 de Instalación), también GNU `patch`, que Ubuntu instala junto con `dkms`.
 - GRUB con `GRUB_DEFAULT=saved` y `GRUB_ENABLE_BLSCFG=true` (lo normal en Fedora). En otros sistemas con GRUB
-  (Ubuntu, Debian), pon `GRUB_DEFAULT=saved` en `/etc/default/grub` y ejecuta `sudo update-grub`. Deja la entrada
+  (Ubuntu, Debian), pon `GRUB_DEFAULT=saved` en `/etc/default/grub` y ejecuta `sudo update-grub`. Se admiten
+  disposiciones con subvolúmenes Btrfs (como `/@/boot/...` o `/@boot/...` en Arch y CachyOS). Deja la entrada
   guardada sin definir o defínela por su id, nunca por su posición en el menú: después de `sudo grub-set-default 0`,
   `reconcile` se detiene con `foreign or unrelated boot default preserved`. El id que corresponde es el de la entrada
   normal que `prepare` guarda como `fallback_entry` en el perfil (en Ubuntu, `gnulinux-simple-` seguido del UUID del

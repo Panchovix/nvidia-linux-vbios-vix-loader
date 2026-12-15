@@ -451,5 +451,152 @@ class ModuleSignatureEnforcementTests(unittest.TestCase):
             self.assertEqual([command[1] for command in self.commands], ["--test-key", "sha256"])
 
 
+class KernelToolchainAndPrerequisitesTests(unittest.TestCase):
+    KERNEL = "6.14.4-2-cachyos"
+
+    def setUp(self):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.root.chmod(0o700)
+        self.build_dir = self.root / f"usr/lib/modules/{self.KERNEL}/build"
+        self.build_dir.mkdir(parents=True)
+        atomic_write(self.build_dir / "Makefile", b"all:\n", 0o644)
+        self.source = self.root / "src/nvidia"
+        self.source.mkdir(parents=True)
+        self.log = self.root / "build.log"
+        self.operations = SystemOperations.__new__(SystemOperations)
+        self.operations.filesystem_root = self.root
+        self.operations.log = None
+        self.operations._run = MagicMock()
+
+    def write_tools(self):
+        atomic_write(self.root / "usr/bin/clang", b"\x7fELFclang", 0o755)
+        atomic_write(self.root / "usr/bin/ld.lld", b"\x7fELFlld", 0o755)
+
+    def test_build_without_config_or_with_gcc_config_runs_plain_make(self):
+        self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_called_once_with(
+            ["make", "modules", "-j4", f"KERNEL_UNAME={self.KERNEL}"],
+            cwd=self.source, log=self.log, timeout=3600)
+        self.operations._run.reset_mock()
+        atomic_write(self.build_dir / ".config", b"CONFIG_CC_IS_GCC=y\n")
+        self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_called_once_with(
+            ["make", "modules", "-j4", f"KERNEL_UNAME={self.KERNEL}"],
+            cwd=self.source, log=self.log, timeout=3600)
+
+    def test_build_with_clang_lld_thinlto_passes_llvm_and_extra_env(self):
+        self.write_tools()
+        atomic_write(self.build_dir / ".config",
+                     b"CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_LLD=y\nCONFIG_LTO_CLANG_THIN=y\n")
+        self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_called_once_with(
+            ["make", "modules", "-j4", f"KERNEL_UNAME={self.KERNEL}", "LLVM=1"],
+            cwd=self.source, log=self.log, timeout=3600,
+            extra_env={"CC": "clang", "KERNEL_CC": "clang", "LD": "ld.lld", "KERNEL_LD": "ld.lld"})
+
+    def test_run_merges_and_validates_extra_env(self):
+        from nvidia_vbios.lifecycle import system
+        ops = SystemOperations.__new__(SystemOperations)
+        ops.filesystem_root = self.root
+        ops.log = None
+        captured = {}
+
+        class FakeProcess:
+            pid = 12345
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return (b"", b"")
+
+        def fake_popen(arguments, **kwargs):
+            captured["arguments"] = arguments
+            captured["env"] = kwargs["env"]
+            return FakeProcess()
+
+        with patch.object(ops, "command_path", return_value="/usr/bin/make"), \
+             patch.object(system, "checked_path"), \
+             patch.object(system.subprocess, "Popen", side_effect=fake_popen):
+            ops._run(["make", "modules", "-j4", "LLVM=1"],
+                     extra_env={"CC": "clang", "KERNEL_CC": "clang", "LD": "ld.lld", "KERNEL_LD": "ld.lld"})
+        self.assertEqual(captured["env"]["CC"], "clang")
+        self.assertEqual(captured["env"]["KERNEL_CC"], "clang")
+        self.assertEqual(captured["env"]["LD"], "ld.lld")
+        self.assertEqual(captured["env"]["KERNEL_LD"], "ld.lld")
+        self.assertEqual(captured["env"]["LC_ALL"], "C")
+
+        with patch.object(ops, "command_path", return_value="/usr/bin/make"), \
+             patch.object(system, "checked_path"):
+            for bad_env in ({"bad_key": "1"}, {"CC": "clang\nevil"}, {"CC": "clang\0evil"}):
+                with self.subTest(bad_env=bad_env), self.assertRaisesRegex(LifecycleError, "unsafe environment"):
+                    ops._run(["make"], extra_env=bad_env)
+
+    def test_missing_clang_or_lld_fails_closed_before_make(self):
+        atomic_write(self.build_dir / ".config", b"CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_LLD=y\n")
+        with self.assertRaisesRegex(LifecycleError, "install the clang package"):
+            self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_not_called()
+
+        atomic_write(self.root / "usr/bin/clang", b"\x7fELFclang", 0o755)
+        with self.assertRaisesRegex(LifecycleError, "install the lld package"):
+            self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_not_called()
+
+    def test_untrusted_config_or_toolchain_binary_fails_closed(self):
+        self.write_tools()
+        config = self.build_dir / ".config"
+        atomic_write(config, b"CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_LLD=y\n")
+        config.chmod(0o666)
+        with self.assertRaisesRegex(LifecycleError, "untrusted"):
+            self.operations.build(self.source, self.KERNEL, 4, self.log)
+        config.chmod(0o600)
+
+        (self.root / "usr/bin/clang").chmod(0o666)
+        with self.assertRaisesRegex(LifecycleError, "untrusted"):
+            self.operations.build(self.source, self.KERNEL, 4, self.log)
+        (self.root / "usr/bin/clang").chmod(0o755)
+
+        (self.root / "usr/bin/ld.lld").chmod(0o666)
+        with self.assertRaisesRegex(LifecycleError, "untrusted"):
+            self.operations.build(self.source, self.KERNEL, 4, self.log)
+        self.operations._run.assert_not_called()
+
+    def test_missing_mokutil_in_prerequisites_includes_package_hint(self):
+        from nvidia_vbios.lifecycle import system
+        from nvidia_vbios.lifecycle.portable import BootOperations
+        from nvidia_vbios.lifecycle.security import checked_path as real_checked_path
+
+        for name in ("make", "modinfo", "depmod", "dracut", "lsinitrd", "grub2-editenv"):
+            atomic_write(self.root / f"usr/bin/{name}", b"bin", 0o755)
+        atomic_write(self.root / f"boot/vmlinuz-{self.KERNEL}", b"kernel", 0o644)
+        atomic_write(self.root / f"boot/initramfs-{self.KERNEL}.img", b"initrd", 0o644)
+
+        def map_root(value):
+            path = Path(value)
+            return path if path.is_relative_to(self.root) else self.root / str(path).lstrip("/")
+
+        fake_commands = {name: str(self.root / f"usr/bin/{name}")
+                         for name in ("make", "modinfo", "depmod", "dracut", "lsinitrd", "grub2-editenv", "mokutil")}
+        sys_ops = SystemOperations.__new__(SystemOperations)
+        sys_ops.log = None
+        with patch.dict(system.COMMANDS, fake_commands), \
+             patch.object(system, "Path", side_effect=map_root), \
+             patch.object(system, "checked_path",
+                          side_effect=lambda path, *args, **kwargs: real_checked_path(path, self.root)):
+            with self.assertRaisesRegex(LifecycleError, r"missing trusted path:.*install the mokutil package"):
+                sys_ops.prerequisites(self.KERNEL, {})
+
+        base = SystemOperations.__new__(SystemOperations)
+        base.filesystem_root = self.root
+        base.log = None
+        base._run = MagicMock()
+        boot_ops = BootOperations(base, self.root, {"boot": {"backend": "grub", "initramfs": "mkinitcpio"}})
+        with patch.object(base, "command_path", side_effect=lambda name: str(self.root / f"usr/bin/{name}")):
+            with self.assertRaisesRegex(LifecycleError, r"missing trusted path:.*install the mokutil package"):
+                boot_ops.prerequisites(self.KERNEL, {})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -424,6 +424,95 @@ class PortableBootTests(unittest.TestCase):
         with self.assertRaises(LifecycleError):
             self.adapter().discover(KERNEL)
 
+    def test_grub_btrfs_subvolume_prefixes_resolve_and_render(self):
+        cases = (
+            ('/@/boot/vmlinuz-' + KERNEL, '/@/boot/intel-ucode.img', '/@/boot/initramfs-' + KERNEL + '.img', '/@/boot'),
+            ('/@snapshots/1/snapshot/boot/vmlinuz-' + KERNEL, '/@snapshots/1/snapshot/boot/intel-ucode.img',
+             '/@snapshots/1/snapshot/boot/initramfs-' + KERNEL + '.img', '/@snapshots/1/snapshot/boot'),
+            ('/@boot/vmlinuz-' + KERNEL, '/@boot/intel-ucode.img', '/@boot/initramfs-' + KERNEL + '.img', '/@boot'),
+        )
+        for loader_kernel, loader_ucode, loader_initrd, expected_prefix in cases:
+            with self.subTest(prefix=expected_prefix):
+                self.write('/boot/vmlinuz-' + KERNEL, b'kernel')
+                self.write('/boot/intel-ucode.img', b'microcode')
+                self.write('/boot/initramfs-' + KERNEL + '.img', b'normal-initrd')
+                stanza = f"""menuentry 'Arch Linux' --id 'normal' {{
+    linux {loader_kernel} root=UUID=reviewed rw quiet
+    initrd {loader_ucode} {loader_initrd}
+}}
+"""
+                self.write('/boot/grub/grub.cfg', stanza.encode())
+                adapter = self.adapter()
+                entry = adapter.discover(KERNEL)
+                self.assertEqual(entry.kernel_path, '/boot/vmlinuz-' + KERNEL)
+                self.assertEqual(entry.initrd_path, '/boot/initramfs-' + KERNEL + '.img')
+                self.assertEqual(entry.supplemental_paths, ('/boot/intel-ucode.img',))
+                self.assertEqual(entry.metadata['grub_boot_prefix'], expected_prefix)
+                plan = adapter.plan(entry, 'vbios-btrfs-one')
+                self.assertEqual(plan.kernel_path, '/boot/nvidia-vbios/vbios-btrfs-one/vmlinuz')
+                self.assertEqual(plan.initrd_path, '/boot/nvidia-vbios/vbios-btrfs-one/initramfs.img')
+                rendered = plan.files[plan.entry_path].decode()
+                self.assertIn(f'linux {expected_prefix}/nvidia-vbios/vbios-btrfs-one/vmlinuz root=UUID=reviewed', rendered)
+                self.assertIn(
+                    f'initrd {expected_prefix}/nvidia-vbios/vbios-btrfs-one/microcode-0-intel-ucode.img '
+                    f'{expected_prefix}/nvidia-vbios/vbios-btrfs-one/initramfs.img',
+                    rendered)
+
+    def test_grub_btrfs_subvolume_rejections(self):
+        # @ in live filesystem configuration or Type #1 paths stays rejected as unsafe.
+        for layout in (
+            {'backend': 'grub', 'initramfs': 'mkinitcpio', 'grub_config': '/@/boot/grub/grub.cfg'},
+            {'backend': 'systemd-boot', 'initramfs': 'mkinitcpio', 'esp': '/@efi'},
+            {'backend': 'systemd-boot', 'initramfs': 'mkinitcpio', 'boot_root': '/@boot'},
+        ):
+            with self.subTest(layout=layout), self.assertRaises(LifecycleError):
+                validate_config({'boot': layout})
+        self.type1('/efi')
+        type1_path = self.root / 'efi/loader/entries/normal.conf'
+        type1_path.write_text(type1_path.read_text().replace('/vmlinuz-' + KERNEL, '/@/vmlinuz-' + KERNEL))
+        with self.assertRaisesRegex(LifecycleError, 'unsafe Type #1 kernel'):
+            self.adapter('systemd-boot', esp='/efi').discover(KERNEL)
+
+        self.write('/boot/vmlinuz-' + KERNEL, b'kernel')
+        self.write('/boot/intel-ucode.img', b'microcode')
+        self.write('/boot/initramfs-' + KERNEL + '.img', b'normal-initrd')
+
+        # Mismatched prefixes between linux and initrd must fail closed.
+        for bad_initrd in ('/initramfs-' + KERNEL + '.img', '/@other/boot/initramfs-' + KERNEL + '.img'):
+            with self.subTest(bad_initrd=bad_initrd):
+                stanza = f"""menuentry 'Arch Linux' --id 'normal' {{
+    linux /@/boot/vmlinuz-{KERNEL} root=UUID=reviewed rw
+    initrd /@/boot/intel-ucode.img {bad_initrd}
+}}
+"""
+                self.write('/boot/grub/grub.cfg', stanza.encode())
+                with self.assertRaisesRegex(LifecycleError, 'inconsistent GRUB image boot prefix'):
+                    self.adapter().discover(KERNEL)
+
+        # @ inside filename after /boot/, inside /@boot/<file>, or a root subvolume path lacking /boot/ must be rejected.
+        for bad_kernel in ('/@/boot/vmlinuz@' + KERNEL, '/@boot/vmlinuz@' + KERNEL, '/boot/@vmlinuz-' + KERNEL, '/@/vmlinuz-' + KERNEL):
+            with self.subTest(bad_kernel=bad_kernel):
+                self.write('/boot/' + bad_kernel.split('/')[-1], b'kernel')
+                stanza = f"""menuentry 'Arch Linux' --id 'normal' {{
+    linux {bad_kernel} root=UUID=reviewed rw
+    initrd /@/boot/initramfs-{KERNEL}.img
+}}
+"""
+                self.write('/boot/grub/grub.cfg', stanza.encode())
+                with self.assertRaisesRegex(LifecycleError, 'missing or ambiguous GRUB image path'):
+                    self.adapter().discover(KERNEL)
+
+        # Ambiguous candidates when both live path and subvolume-stripped path exist.
+        self.write('/root_subvol/boot/vmlinuz-' + KERNEL, b'other-kernel')
+        stanza = f"""menuentry 'Arch Linux' --id 'normal' {{
+    linux /root_subvol/boot/vmlinuz-{KERNEL} root=UUID=reviewed rw
+    initrd /root_subvol/boot/initramfs-{KERNEL}.img
+}}
+"""
+        self.write('/boot/grub/grub.cfg', stanza.encode())
+        with self.assertRaisesRegex(LifecycleError, 'ambiguous GRUB image path'):
+            self.adapter().discover(KERNEL)
+
 
 if __name__ == '__main__':
     unittest.main()

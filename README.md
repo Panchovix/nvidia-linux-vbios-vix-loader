@@ -7,7 +7,7 @@ written. It patches the NVIDIA open kernel modules so the GSP firmware starts wi
 them in a separate boot entry, rebuilds them automatically after kernel updates, and keeps your normal boot
 entry as a fallback.
 
-Works with NVIDIA 615.x (R615) drivers and 620.70.06. It may stop working in a future driver if NVIDIA decides to
+Works with NVIDIA 615.x (R615) and 620.x drivers (tested on 620.70.06 and 620.85.02). It may stop working in a future driver if NVIDIA decides to
 change or remove the override, so after every driver update run `nvbios system status` and check an edited value
 (for example the power limits in `nvidia-smi -q -d POWER`).
 
@@ -45,7 +45,7 @@ Corporation.
 
 | Platform | State |
 | --- | --- |
-| Fedora 43, GRUB/BLS, dracut, DNF5, NVIDIA 615.x or 620.70.06 open kernel modules installed with the `.run` installer | **Supported**: used on real hardware |
+| Fedora 43, GRUB/BLS, dracut, DNF5, NVIDIA 615.x or 620.x (620.70.06, 620.85.02) open kernel modules installed with the `.run` installer | **Supported**: used on real hardware |
 | RHEL family, Debian/Ubuntu, Arch/CachyOS/EndeavourOS, systemd-boot, UKI, Secure Boot (all with the `.run` driver) | **Experimental**: users report it working on Ubuntu, Kubuntu, Debian, CachyOS and Arch Linux; the maintainer only uses Fedora |
 | NVIDIA drivers from a package manager (RPM Fusion, NVIDIA repos, apt, pacman), open kernel modules 615+ | **Experimental**: a user reports it working on Ubuntu 26.04 with apt, with the source registered by hand; the automatic download after a driver upgrade has synthetic tests only |
 | NixOS with NVIDIA 615+ open kernel modules, through the [NixOS module](#nixos) instead of `nvbios system` | **Experimental**: evaluated and built in a container with nixos-unstable (620.73.04) and with NixOS 26.05 plus `mkDriver`; not yet booted on hardware |
@@ -193,14 +193,18 @@ hardware.nvidiaVbiosOverride.driverPackage = config.boot.kernelPackages.nvidiaPa
 
 ## What you need
 
-- A working NVIDIA 615.x (R615) or 620.70.06 driver with the **open** kernel modules; `nvidia-smi` must list your GPUs.
+- A working NVIDIA 615.x (R615) or 620.x (620.70.06, 620.85.02) driver with the **open** kernel modules; `nvidia-smi` must list your GPUs.
 - The unpatched source of the open kernel modules for the **exact** installed version, for example:
-  `git clone --depth 1 --branch 620.70.06 https://github.com/NVIDIA/open-gpu-kernel-modules`
+  `git clone --depth 1 --branch 620.85.02 https://github.com/NVIDIA/open-gpu-kernel-modules`
 - Python 3.11 or newer, the headers for the running kernel (`kernel-devel` on Fedora), `make`, `dracut`,
-  `grub2-editenv` and `mokutil`. With DNF5, also `libdnf5-plugin-actions`. For a distribution's DKMS build fixes
-  (step 4 of Install), also GNU `patch`, which Ubuntu installs with `dkms`.
+  `grub2-editenv` and `mokutil` (`mokutil` is required even when Secure Boot is disabled, for example on minimal Arch
+  Linux installs, so Secure Boot state can be verified). Kernels built with Clang/LLD/LTO (such as CachyOS) also
+  require `clang` and `lld` (detected automatically from the kernel configuration, matching DKMS). With DNF5, also
+  `libdnf5-plugin-actions`. For a distribution's DKMS build fixes (step 4 of Install), also GNU `patch`, which Ubuntu
+  installs with `dkms`.
 - GRUB with `GRUB_DEFAULT=saved` and `GRUB_ENABLE_BLSCFG=true` (Fedora's defaults). On other GRUB systems
-  (Ubuntu, Debian), set `GRUB_DEFAULT=saved` in `/etc/default/grub` and run `sudo update-grub`. Leave the saved entry
+  (Ubuntu, Debian), set `GRUB_DEFAULT=saved` in `/etc/default/grub` and run `sudo update-grub`. Btrfs subvolume layouts
+  (such as `/@/boot/...` or `/@boot/...` on Arch and CachyOS) are supported. Leave the saved entry
   unset or set it by id, never by menu position: after `sudo grub-set-default 0`, `reconcile` stops with
   `foreign or unrelated boot default preserved`. The id to use is the normal entry that `prepare` records as
   `fallback_entry` in the profile (on Ubuntu, `gnulinux-simple-` followed by the root file system's UUID).

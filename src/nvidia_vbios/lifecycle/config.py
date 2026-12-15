@@ -9,7 +9,7 @@ from .security import LifecycleError, checked_path, digest, token, source_tree_h
 
 HASH = re.compile(r"[0-9a-f]{64}")
 # Relocated runtime representations and the family each one belongs to. The last two verify only against
-# their full ROM (the payload alone does not parse as a ROM), so enrollment keeps that ROM.
+# their full ROM (the payload alone is not a source ROM: normalizing it is refused), so enrollment keeps that ROM.
 REPRESENTATION_FAMILY = {"ada-relocated-v1": "ada", "ada-relocated-v2": "ada", "ampere-relocated-v1": "ampere"}
 ARCHIVE_VERIFIED = ("ada-relocated-v2", "ampere-relocated-v1")
 BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-1][0-9a-f]\.[0-7]")

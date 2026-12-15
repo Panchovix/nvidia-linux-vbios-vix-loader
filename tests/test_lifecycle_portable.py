@@ -803,6 +803,90 @@ class PortableLifecycleTests(unittest.TestCase):
         self.assertEqual(before, sorted(str(path.relative_to(self.root)) for path in self.root.rglob('*')))
         self.assertEqual(self.ops.builds, 0)
 
+    def test_grub_btrfs_subvolume_rolling_lifecycle_disable_select_and_retention(self):
+        from nvidia_vbios.lifecycle import portable_retention
+        self.backend, self.nested, self.rolling, self.true_uki = 'grub', False, True, False
+        self.old, self.new = '6.12.9-1-cachyos', '6.12.10-1-cachyos'
+        self.config['userspace'] = {'provider': ARCH_PLATFORM.package_provider}
+        self.config['boot'] = {'backend': 'grub', 'initramfs': 'mkinitcpio', 'kernel_package': 'linux-cachyos'}
+        self.config['retain_boot_generations'] = 2
+        (self.root / 'var/lib/pacman').mkdir(parents=True)
+
+        def write_rolling(kernel):
+            kernel_data = ('REVIEWED KERNEL ' + kernel).encode()
+            (self.root / f'usr/lib/modules/{kernel}').mkdir(parents=True, exist_ok=True)
+            self.write('/boot/vmlinuz-linux-cachyos', kernel_data)
+            self.write('/boot/initramfs-linux-cachyos.img', ('NORMAL INITRD ' + kernel).encode())
+            self.write('/boot/intel-ucode.img', MICROCODE)
+            self.write(f'/usr/lib/modules/{kernel}/pkgbase', b'linux-cachyos\n')
+            self.write(f'/usr/lib/modules/{kernel}/vmlinuz', kernel_data)
+
+        write_rolling(self.old)
+        stanza = f"""source $prefix/nvidia-vbios.cfg
+menuentry 'CachyOS Linux' --class cachyos --id 'cachyos-grub' {{
+    insmod btrfs
+    search --no-floppy --fs-uuid --set=root reviewed
+    linux /@/boot/vmlinuz-linux-cachyos {OPTIONS}
+    initrd /@/boot/intel-ucode.img /@/boot/initramfs-linux-cachyos.img
+}}
+"""
+        self.write('/boot/grub/grub.cfg', stanza.encode())
+        adapter = BootAdapter(self.root, self.config)
+        normal_entry = adapter.discover(self.old, 'cachyos-grub')
+        self.assertEqual(normal_entry.kernel_path, '/boot/vmlinuz-linux-cachyos')
+        self.assertEqual(normal_entry.metadata['grub_boot_prefix'], '/@/boot')
+        normal = adapter.fallback_record(normal_entry)
+        self.config.update(normal_boot=normal, fallback_entry=normal['entry'],
+                           fallback_sha256=normal['sha256'], fallback_files=normal['boot_files'])
+        self.write_config()
+        self.ops = PortableFakeOperations(self.root, self.config, ARCH_PLATFORM)
+        self.worker = PortableReconciler(self.root, self.ops)
+
+        first = self.worker.reconcile(self.old)
+        self.assertEqual((first['state'], self.ops.environment['saved_entry']), ('ready', first['entry']))
+        first_id = self.fleet()['boot_generations'][first['entry']]['managed_id']
+        first_cfg = (self.root / f'boot/grub/nvidia-vbios-entries/{first_id}.cfg').read_text()
+        self.assertIn(f'linux /@/boot/nvidia-vbios/{first_id}/vmlinuz {OPTIONS}', first_cfg)
+        self.assertIn(f'initrd /@/boot/nvidia-vbios/{first_id}/microcode-0-intel-ucode.img '
+                      f'/@/boot/nvidia-vbios/{first_id}/initramfs.img', first_cfg)
+
+        self.assertEqual(self.worker.restore_normal_default(), {'state': 'normal', 'entry': 'cachyos-grub'})
+        self.assertEqual(self.ops.environment['saved_entry'], 'cachyos-grub')
+
+        write_rolling(self.new)
+        second = self.worker.reconcile(self.new, select_default=True)
+        self.assertEqual((second['state'], self.ops.environment['saved_entry']), ('ready', second['entry']))
+        second_id = self.fleet()['boot_generations'][second['entry']]['managed_id']
+        second_cfg = (self.root / f'boot/grub/nvidia-vbios-entries/{second_id}.cfg').read_text()
+        self.assertIn(f'linux /@/boot/nvidia-vbios/{second_id}/vmlinuz {OPTIONS}', second_cfg)
+        self.assertIn(f'initrd /@/boot/nvidia-vbios/{second_id}/microcode-0-intel-ucode.img '
+                      f'/@/boot/nvidia-vbios/{second_id}/initramfs.img', second_cfg)
+
+        # Reconcile a third rolling kernel with matching running state and verify portable retention keeps 2 and prunes the oldest.
+        third_kernel = '6.12.11-1-cachyos'
+        write_rolling(third_kernel)
+        third = self.worker.reconcile(third_kernel)
+        self.assertEqual((third['state'], self.ops.environment['saved_entry']), ('ready', third['entry']))
+        self.write('/proc/sys/kernel/osrelease', third_kernel.encode())
+        self.write('/sys/module/nvidia/version', VERSION.encode())
+        self.write('/sys/module/nvidia/srcversion', third['module_metadata']['nvidia.ko']['srcversion'].encode())
+        for name, value in third['module_parameters'].items():
+            self.write('/sys/module/nvidia/parameters/' + name, value.encode())
+        first_files = self.fleet()['boot_generations'][first['entry']]['files']
+        retention = portable_retention.prune(self.worker, third, 2)
+        self.assertEqual((retention['state'], retention['removed'], retention['retained']),
+                         ('complete', [first['entry']], 2))
+        for item in first_files:
+            self.assertFalse((self.root / item['path'].lstrip('/')).exists())
+        self.assertFalse((self.root / f'boot/grub/nvidia-vbios-entries/{first_id}.cfg').exists())
+        self.assertTrue((self.root / f'boot/nvidia-vbios/{second_id}/vmlinuz').is_file())
+        self.assertTrue((self.root / 'boot/vmlinuz-linux-cachyos').is_file())
+        self.assertTrue((self.root / 'boot/initramfs-linux-cachyos.img').is_file())
+        include = (self.root / 'boot/grub/nvidia-vbios.cfg').read_text()
+        self.assertNotIn(first_id, include)
+        self.assertIn(second_id, include)
+        self.assertIn(self.fleet()['boot_generations'][third['entry']]['managed_id'], include)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -106,7 +106,12 @@ class BootOperations:
                     if not line.lstrip().startswith('#') and any(value in line for value in ('RmLinuxVbiosOverride=2', 'RmLinuxVbiosOverrideImage=')):
                         raise LifecycleError('global VBIOS activation conflicts with isolated boot images')
         for name in ('make', 'modinfo', 'depmod', 'mokutil'):
-            checked_path(Path(self.base.command_path(name)).resolve(), self.root)
+            try:
+                checked_path(Path(self.base.command_path(name)).resolve(), self.root)
+            except LifecycleError as exc:
+                if name == 'mokutil' and str(exc).startswith('missing trusted path:'):
+                    raise LifecycleError(f'{exc} (install the mokutil package so Secure Boot state can be checked)') from None
+                raise
         state = self.base._text(['mokutil', '--sb-state']).lower()
         if 'secureboot enabled' in state or 'secure boot enabled' in state:
             self.base._signing_paths(kernel, config)

@@ -24,6 +24,7 @@ COMMANDS = {
     "rpm": "/usr/bin/rpm", "modinfo": "/usr/sbin/modinfo", "make": "/usr/bin/make", "patch": "/usr/bin/patch",
     "depmod": "/usr/sbin/depmod", "dracut": "/usr/bin/dracut", "lsinitrd": "/usr/bin/lsinitrd",
     "mokutil": "/usr/bin/mokutil", "nvidia-smi": "/usr/bin/nvidia-smi",
+    "clang": "/usr/bin/clang", "ld.lld": "/usr/bin/ld.lld",
     "systemctl": "/usr/bin/systemctl", "grub2-editenv": "/usr/bin/grub2-editenv", "restorecon": "/usr/sbin/restorecon",
 }
 
@@ -36,6 +37,14 @@ _ENFORCING_CONFIG = ("CONFIG_MODULE_SIG_FORCE", "CONFIG_LOCK_DOWN_IN_EFI_SECURE_
                      "CONFIG_EFI_SECURE_BOOT_LOCK_DOWN", "CONFIG_EFI_SECURE_BOOT_SIG_ENFORCE")
 
 
+def _kernel_config(kernel, root=Path("/")):
+    root = Path(root)
+    build = (root / f"usr/lib/modules/{token(kernel)}/build").resolve()
+    config = checked_path(build / ".config", root)
+    return dict(line.split("=", 1) for line in config.read_text().splitlines()
+                if line.startswith("CONFIG_") and "=" in line)
+
+
 def module_signature_enforcement(kernel, options="", root=Path("/")):
     """Why `kernel` may refuse an out-of-tree module that the MOK list does not trust, or None.
 
@@ -45,10 +54,7 @@ def module_signature_enforcement(kernel, options="", root=Path("/")):
     running kernel enforces now. A missing, unreadable or unparseable input counts as enforced."""
     root = Path(root)
     try:
-        build = (root / f"usr/lib/modules/{token(kernel)}/build").resolve()
-        config = checked_path(build / ".config", root)
-        values = dict(line.split("=", 1) for line in config.read_text().splitlines()
-                      if line.startswith("CONFIG_") and "=" in line)
+        values = _kernel_config(kernel, root)
     except (LifecycleError, OSError, UnicodeError, ValueError):
         return f"cannot read the kernel configuration of {kernel}"
     if not values:
@@ -119,13 +125,20 @@ class SystemOperations:
         checked_path(path, missing=True)
         self.log = path
 
-    def _run(self, command, *, cwd=None, log=None, timeout=120, allow_failure=False):
+    def _run(self, command, *, cwd=None, log=None, timeout=120, allow_failure=False, extra_env=None):
         executable = self.command_path(str(command[0]))
         if not executable.startswith("/"):
             raise LifecycleError("production command must use a fixed absolute executable")
         checked_path(Path(executable).resolve())
         arguments = [executable, *[str(arg) for arg in command[1:]]]
         environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C", "LC_ALL": "C"}
+        if extra_env:
+            for key, value in extra_env.items():
+                if not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+                    raise LifecycleError("unsafe environment variable name")
+                if not isinstance(value, str) or "\0" in value or "\n" in value:
+                    raise LifecycleError("unsafe environment variable value")
+                environment[key] = value
         destination = log or self.log
         stream = None
         try:
@@ -472,7 +485,12 @@ class SystemOperations:
         checked_path(Path(f"/boot/vmlinuz-{kernel}"))
         checked_path(Path(f"/boot/initramfs-{kernel}.img"))
         for name in ("make", "modinfo", "depmod", "dracut", "lsinitrd", "grub2-editenv", "mokutil"):
-            checked_path(Path(COMMANDS[name]).resolve())
+            try:
+                checked_path(Path(COMMANDS[name]).resolve())
+            except LifecycleError as exc:
+                if name == "mokutil" and str(exc).startswith("missing trusted path:"):
+                    raise LifecycleError(f"{exc} (install the mokutil package so Secure Boot state can be checked)") from None
+                raise
         import re
         grub = Path("/etc/default/grub")
         checked_path(grub)
@@ -510,9 +528,50 @@ class SystemOperations:
             raise LifecycleError(f"Secure Boot signing certificate is not enrolled ({enforced})")
         return tool, key, certificate
 
+    def _toolchain_binary(self, name, boundary, missing_message):
+        tool_path = Path(self.command_path(name))
+        if boundary != Path("/") and not tool_path.is_relative_to(boundary):
+            candidate = boundary / str(tool_path).lstrip("/")
+        else:
+            candidate = tool_path
+        if not candidate.exists() and not candidate.is_symlink():
+            raise LifecycleError(missing_message.format(path=tool_path))
+        checked_path(candidate.resolve(), boundary)
+        return candidate
+
+    def _kernel_toolchain(self, kernel):
+        boundary = Path(getattr(self, "filesystem_root", Path("/")))
+        build_dir = boundary / f"usr/lib/modules/{token(kernel)}/build"
+        cfg = build_dir / ".config"
+        if not cfg.exists() and not cfg.is_symlink():
+            return ([], {})
+        values = _kernel_config(kernel, boundary)
+        args = []
+        env = {}
+        use_clang = values.get("CONFIG_CC_IS_CLANG") == "y"
+        use_lld = any(values.get(k) == "y" for k in (
+            "CONFIG_LD_IS_LLD", "CONFIG_LTO_CLANG", "CONFIG_LTO_CLANG_THIN", "CONFIG_LTO_CLANG_FULL"))
+        if use_clang:
+            self._toolchain_binary(
+                "clang", boundary,
+                f"kernel {kernel} was built with Clang (CONFIG_CC_IS_CLANG=y), but {{path}} is missing (install the clang package)")
+            args.append("LLVM=1")
+            env["CC"] = "clang"
+            env["KERNEL_CC"] = "clang"
+        if use_lld:
+            self._toolchain_binary(
+                "ld.lld", boundary,
+                f"kernel {kernel} requires LLD (CONFIG_LD_IS_LLD=y / Clang LTO), but {{path}} is missing (install the lld package)")
+            env["LD"] = "ld.lld"
+            env["KERNEL_LD"] = "ld.lld"
+        return (args, env)
+
     def build(self, source, kernel, jobs, log):
-        self._run(["make", "modules", f"-j{jobs}", f"KERNEL_UNAME={kernel}"],
-                  cwd=source, log=log, timeout=3600)
+        extra_args, extra_env = self._kernel_toolchain(kernel)
+        kwargs = {"cwd": source, "log": log, "timeout": 3600}
+        if extra_env:
+            kwargs["extra_env"] = extra_env
+        self._run(["make", "modules", f"-j{jobs}", f"KERNEL_UNAME={kernel}", *extra_args], **kwargs)
 
     def modinfo(self, path):
         return {field: self._text(["modinfo", "-F", field, path]) for field in
