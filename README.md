@@ -45,7 +45,7 @@ Corporation.
 
 | Platform | State |
 | --- | --- |
-| Fedora 43, GRUB/BLS, dracut, DNF5, NVIDIA 615.x or 620.x (620.70.06, 620.85.02) open kernel modules installed with the `.run` installer | **Supported**: used on real hardware |
+| Fedora 43 and 44, GRUB/BLS, dracut, DNF5, NVIDIA 615.x or 620.x (620.70.06, 620.85.02) open kernel modules installed with the `.run` installer | **Supported**: used on real hardware |
 | RHEL family, Debian/Ubuntu, Arch/CachyOS/EndeavourOS, systemd-boot, UKI, Secure Boot (all with the `.run` driver) | **Experimental**: users report it working on Ubuntu, Kubuntu, Debian, CachyOS and Arch Linux; the maintainer only uses Fedora |
 | NVIDIA drivers from a package manager (RPM Fusion, NVIDIA repos, apt, pacman), open kernel modules 615+ | **Experimental**: a user reports it working on Ubuntu 26.04 with apt, with the source registered by hand; the automatic download after a driver upgrade has synthetic tests only |
 | NixOS with NVIDIA 615+ open kernel modules, through the [NixOS module](#nixos) instead of `nvbios system` | **Experimental**: evaluated and built in a container with nixos-unstable (620.73.04) and with NixOS 26.05 plus `mkDriver`; not yet booted on hardware |
@@ -355,6 +355,15 @@ expanded GPU count merely by downloading this repository.
   boot entry for the new kernel, with the distribution's DKMS build fixes for that kernel (see step 4 of Install).
   If a build fails, the timer repeats it only after 24 hours, unless the package hook runs again or the kernel,
   driver, source, profile or loader changes. `sudo nvbios system reconcile` tries it at once.
+- **Fedora's `grub2-mkconfig`** rewrites the kernel command line of every boot entry, the override entries
+  included, when a kernel install follows a TuneD update or a change to `/etc/default/grub` (a Fedora release
+  upgrade does this). Since 0.1.9 the loader accepts that rewrite and keeps the override as the default, so update
+  the loader before upgrading Fedora. With 0.1.8 or older the upgraded kernel could start without the NVIDIA driver
+  (`VBIOS_BLOCKED: last ready boot artifact changed`). To recover, choose the previous kernel's "VBIOS override"
+  entry in the boot menu, run `sudo nvbios system disable`, update this checkout and install it with
+  `sudo ./nvbios system install --repository "$PWD"`, then follow "If you already ran `disable`" under
+  [Add a GPU to an existing setup](#add-a-gpu-to-an-existing-setup) with the same files. Then
+  `sudo nvbios system reconcile` builds the new kernel; reboot when `sudo nvbios system status` shows it ready.
 - **Driver updates** (`.run` installs): run `sudo nvbios system pre-install` before removing the old driver,
   install the new driver, then register the matching unpatched source of the new version:
 

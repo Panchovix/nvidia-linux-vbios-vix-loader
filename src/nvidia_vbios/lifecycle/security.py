@@ -26,6 +26,17 @@ def token(value: str, label: str = "kernel") -> str:
     return value
 
 
+def nvidia_activation(options: str) -> bool:
+    """Foreign NVIDIA registry activation in a kernel command line or GRUB variable.
+
+    The kernel matches parameter names with - and _ interchangeable, so
+    nvidia.NVreg-RegistryDwords= is the same parameter as nvidia.NVreg_RegistryDwords=,
+    and its argument parser drops double quotes (nvidia."NVreg_RegistryDwords=...").
+    """
+    return ("nvidia.NVreg_Registry" in options.replace('"', "").replace("-", "_")
+            or "RmLinuxVbiosOverride" in options)
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

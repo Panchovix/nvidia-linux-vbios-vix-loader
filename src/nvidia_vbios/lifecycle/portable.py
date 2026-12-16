@@ -16,7 +16,7 @@ from .config import load_config, select_source
 from .engine import (Reconciler, CONFIG, STATE, ACTIVATION_PATH, FORCE_PATH, FORCE_BYTES,
                      ACTIVATION_GENERATION, BOOTABLE_IMAGES, modprobe_configuration, typed_parameters,
                      override_image_estimate)
-from .security import LifecycleError, checked_path, digest, hash_file, json_write, atomic_write, token
+from .security import LifecycleError, checked_path, digest, hash_file, json_write, atomic_write, nvidia_activation, token
 
 EFI_GUID = '4a67b082-0a4c-41cf-b6c7-440b29bb8c4f'
 
@@ -224,7 +224,7 @@ class PortableReconciler(Reconciler):
     def _recovery_normal(self, config, kernel, version, record=None):
         self._os_modules_present(kernel)
         entry = self._validate_normal(config, record) if record else self.boot.discover(kernel)
-        if 'nvidia.NVreg_Registry' in entry.options or 'RmLinuxVbiosOverride' in entry.options:
+        if nvidia_activation(entry.options):
             raise LifecycleError('normal recovery entry contains foreign VBIOS activation')
         self.boot.check_selector(entry.entry_id)
         stock, stock_version = self._stock_module(kernel, [])
@@ -420,7 +420,7 @@ class PortableReconciler(Reconciler):
         source, inspection = select_source(config,version,self.ops.inspect_source,self.root)
         self._fallback(config,self._effective_fleet(config))
         entry = self.boot.discover(kernel)
-        if 'nvidia.NVreg_Registry' in entry.options or 'RmLinuxVbiosOverride' in entry.options:
+        if nvidia_activation(entry.options):
             raise LifecycleError('normal entry contains foreign VBIOS activation')
         payloads={};actual=self.ops.inventory()
         for device in config.devices:

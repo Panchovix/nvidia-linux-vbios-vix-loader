@@ -1,5 +1,6 @@
 """Retention exercises generated initramfs/BLS pairs in synthetic Fedora roots."""
 import json
+import re
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -60,6 +61,25 @@ class RetentionTests(unittest.TestCase):
         result = retention.prune(self.worker, states[-1], keep=2)
         self.assertEqual(len(result['removed']), 2)
         self.assertEqual(len(self.images()), 2)
+
+    def test_fedora_options_rewrite_does_not_block_retention(self):
+        states = self.older_four()
+        oldest = self.worker.path(f"/boot/loader/entries/{states[0]['entry']}.conf")
+        published = oldest.read_bytes()
+        # Options edited in one managed entry only: not ours to delete.
+        atomic_write(oldest, published.replace(b'ro quiet', b'ro quiet init=/bin/sh'))
+        result = retention.prune(self.worker, states[-1])
+        self.assertEqual((result['state'], result['removed']), ('deferred', []))
+        self.assertIn('changed externally', result['warnings'][0])
+        # grub2-mkconfig rewrote every entry, normal ones included: still ours.
+        atomic_write(oldest, published)
+        for path in self.worker.path('/boot/loader/entries').glob('*.conf'):
+            atomic_write(path, re.sub(rb'(?m)^options.*$', b'options root=UUID=test ro quiet pci=realloc ', path.read_bytes()))
+        result = retention.prune(self.worker, states[-1])
+        self.assertEqual((result['state'], result['removed']), ('complete', [states[0]['entry']]))
+        self.assertEqual(len(self.images()), 3)
+        # A profile returning to a retained ID still gets a fresh suffix instead of a conflict.
+        self.assertTrue(self.worker._retained_generation(states[1]['entry']))
 
     def test_pending_boot_retains_all_generations(self):
         states = self.older_four()

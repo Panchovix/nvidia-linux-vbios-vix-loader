@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-from .security import LifecycleError, hash_file, json_write, token
+from .security import LifecycleError, json_write, token
 
 HISTORY = 'boot-history.json'
 
@@ -61,7 +61,7 @@ def remember(worker):
             continue
         for name, digest in files.items():
             worker.trusted(worker.path(name))
-            if hash_file(worker.path(name)) != digest:
+            if not worker._managed_entry_matches(worker.path(name), digest, kernel, repair=True):
                 raise LifecycleError('committed boot bytes changed before retention registration')
         if previous and previous['state'] != 'removed':
             raise LifecycleError('retained generation has conflicting fingerprints')
@@ -151,7 +151,7 @@ def prune(worker, status, keep=3):
                 path = worker.path(name)
                 worker.trusted(path, missing=True)
                 if path.exists():
-                    if hash_file(path) != digest:
+                    if not worker._managed_entry_matches(path, digest, record['kernel']):
                         raise LifecycleError('managed boot artifact changed externally')
                 elif record['state'] != 'retiring':
                     raise LifecycleError('managed boot artifact missing outside retirement')

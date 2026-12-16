@@ -47,7 +47,7 @@ de NVIDIA Corporation.
 
 | Plataforma | Estado |
 | --- | --- |
-| Fedora 43, GRUB/BLS, dracut, DNF5, módulos abiertos NVIDIA 615.x o 620.x (620.70.06, 620.85.02) instalados con el instalador `.run` | **Soportado**: usado en hardware real |
+| Fedora 43 y 44, GRUB/BLS, dracut, DNF5, módulos abiertos NVIDIA 615.x o 620.x (620.70.06, 620.85.02) instalados con el instalador `.run` | **Soportado**: usado en hardware real |
 | Familia RHEL, Debian/Ubuntu, Arch/CachyOS/EndeavourOS, systemd-boot, UKI, Secure Boot (todos con el driver `.run`) | **Experimental**: usuarios reportan que funciona en Ubuntu, Kubuntu, Debian, CachyOS y Arch Linux; el mantenedor solo usa Fedora |
 | Drivers NVIDIA de un gestor de paquetes (RPM Fusion, repositorios de NVIDIA, apt, pacman), módulos abiertos 615+ | **Experimental**: un usuario reporta que funciona en Ubuntu 26.04 con apt, con el código fuente registrado a mano; la descarga automática tras una actualización del driver solo tiene pruebas sintéticas |
 | NixOS con módulos abiertos NVIDIA 615+, mediante el [módulo de NixOS](#nixos) en vez de `nvbios system` | **Experimental**: evaluado y compilado en un contenedor con nixos-unstable (620.73.04) y con NixOS 26.05 más `mkDriver`; todavía sin arrancar en hardware |
@@ -365,6 +365,17 @@ amplía el límite del runtime o módulo que ya tenías instalado.
   kernel (ver el paso 4 de Instalación). Si una compilación falla, el temporizador solo la repite después de 24 horas,
   salvo que el hook de paquetes vuelva a correr o cambien el kernel, el driver, el código fuente, el perfil o el
   loader. `sudo nvbios system reconcile` la intenta de inmediato.
+- **`grub2-mkconfig` de Fedora** reescribe la línea de comandos del kernel de todas las entradas de arranque,
+  incluidas las del override, cuando una instalación de kernel llega después de una actualización de TuneD o de un
+  cambio en `/etc/default/grub` (pasa al actualizar Fedora de versión). Desde la 0.1.9 el loader acepta esa
+  reescritura y mantiene el override como predeterminado, así que actualiza el loader antes de actualizar Fedora. Con
+  la 0.1.8 o anterior el kernel nuevo podía arrancar sin el driver NVIDIA (`VBIOS_BLOCKED: last ready boot artifact
+  changed`). Para recuperarlo, elige en el menú de arranque la entrada "VBIOS override" del kernel anterior, ejecuta
+  `sudo nvbios system disable`, actualiza este checkout e instálalo con
+  `sudo ./nvbios system install --repository "$PWD"`, y sigue "Si ya ejecutaste `disable`" en
+  [Agregar una GPU a una instalación existente](#agregar-una-gpu-a-una-instalación-existente) con los mismos
+  archivos. Después `sudo nvbios system reconcile` compila el kernel nuevo; reinicia cuando
+  `sudo nvbios system status` lo muestre listo.
 - **Driver** (instalación `.run`): ejecuta `sudo nvbios system pre-install` antes de quitar el driver anterior,
   instala el nuevo y registra el código fuente sin parchear de la nueva versión:
 

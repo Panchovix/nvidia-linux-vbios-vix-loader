@@ -12,7 +12,7 @@ from ..limits import REGISTRY_STRING_MAX_BYTES
 from . import distribution_patches, vfe_layouts
 from .config import load_config, resume_command, select_source
 from .security import (LifecycleError, LockBusy, atomic_write, checked_path, digest, hash_file, json_write, locked,
-                       token, exchange_directory)
+                       nvidia_activation, token, exchange_directory)
 
 STATE = "/var/lib/nvidia-vbios/lifecycle"
 CONFIG = "/etc/nvidia-vbios/lifecycle.json"
@@ -228,7 +228,7 @@ def parse_bls(data: bytes, kernel: str | None = None, *, supplemental_initrd=("$
         if image != "$tuned_initrd" and (not re.fullmatch(r"/[A-Za-z0-9_./+-]+", image) or ".." in Path(image).parts or "//" in image):
             raise LifecycleError("unsafe supplemental initrd token")
     options = values["options"]
-    if "nvidia.NVreg_Registry" in options or any(character in options for character in ("`", ";", "\x00", "\r", "\n")) or "$(" in options:
+    if nvidia_activation(options) or any(character in options for character in ("`", ";", "\x00", "\r", "\n")) or "$(" in options:
         raise LifecycleError("normal fallback contains NVIDIA activation or unsafe options")
     pattern = r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
     for variable in re.finditer(pattern, options):
@@ -252,6 +252,49 @@ def managed_bls(base: bytes, kernel: str, image: str, *, supplemental_initrd=("$
         f"{line.split(None, 1)[0]} {values[line.split(None, 1)[0]]}"
         if line.split() and line.split(None, 1)[0] in values else line
         for line in base.decode().splitlines()) + "\n").encode()
+
+
+# Fedora's grub2-mkconfig (10_linux update_bls_cmdline) rewrites the options line of every BLS
+# file from /etc/default/grub and drops $tuned_params. 20-grub.install runs it on a kernel install
+# whenever /etc/kernel/cmdline is older than /etc/default/grub, which every TuneD update touches.
+# TuneD's kernel-install hook re-adds the variable only to <machine-id>-*.conf, never to vbios-*.
+TUNED_PARAMS = ("$tuned_params", "${tuned_params}")
+
+
+def tuned_params_repair(data: bytes) -> bytes | None:
+    """`data` with $tuned_params appended again to its single options line, else None."""
+    lines = data.split(b"\n")
+    found = [index for index, line in enumerate(lines) if line.split(None, 1)[:1] == [b"options"]]
+    if len(found) != 1 or any(name.encode() in lines[found[0]] for name in TUNED_PARAMS):
+        return None
+    lines[found[0]] = lines[found[0]].rstrip(b" \t") + b" $tuned_params"
+    return b"\n".join(lines)
+
+
+def follows_normal_options(data: bytes, base: bytes, kernel: str, image: str, **bls_options) -> bool:
+    """A managed entry equal to managed_bls(base, kernel, image) except for an options line with
+    the normal entry's words, $tuned_params aside: a command-line update applied to every BLS
+    file (grub2-mkconfig after editing /etc/default/grub, grubby --update-kernel=ALL). `image`
+    comes from the entry's own ID, so the initrd it boots stays the recorded one."""
+    def words(line):
+        return [word for word in re.split(r"[ \t]+", line.strip(" \t"))[1:] if word not in TUNED_PARAMS]
+    if b"\r" in data or b"\x00" in data:
+        return False
+    try:
+        actual = data.decode().split("\n")
+        expected = managed_bls(base, kernel, image, **bls_options).decode().split("\n")
+    except (LifecycleError, UnicodeError):
+        return False
+    if len(actual) != len(expected):
+        return False
+    for mine, theirs in zip(actual, expected):
+        if mine == theirs:
+            continue
+        # The kernel splits its command line on spaces only; GRUB passes the line as typed.
+        if (not re.fullmatch(r"options[ \t][\x20-\x7e\t]*", mine) or not theirs.startswith("options ")
+                or words(mine) != words(theirs) or nvidia_activation(mine)):
+            return False
+    return True
 
 
 class Reconciler:
@@ -315,6 +358,61 @@ class Reconciler:
         return {"supplemental_initrd": layout.get("supplemental_initrd", ["$tuned_initrd"]),
                 "option_variables": layout.get("option_variables", ["tuned_params", "kernelopts"])}
 
+    def _managed_entry_matches(self, path, sha256, kernel, config=None, *, repair=False):
+        """Recorded bytes of a trusted file, or a managed BLS entry whose options line Fedora rewrote.
+
+        The exact TuneD repair restores the bytes this lifecycle published; only callers holding
+        reconcile.lock pass `repair` to write them back. An options line that follows the normal
+        entry stays as the user set it. The kernel and initramfs it boots keep exact records;
+        anything else is still a change.
+        """
+        if hash_file(path) == sha256:
+            return True
+        prefix = f"vbios-{kernel}-"
+        if (path.parent != self.path("/boot/loader/entries") or path.suffix != ".conf"
+                or not path.name.startswith(prefix)):
+            return False
+        data = path.read_bytes()
+        restored = tuned_params_repair(data)
+        if restored is not None and digest(restored) == sha256:
+            if repair:
+                try:
+                    atomic_write(path, restored, path.stat().st_mode & 0o777)
+                    self.ops.restore_labels([path])
+                except (LifecycleError, OSError):
+                    pass  # the recorded bytes are proven; writing them back is only tidying
+            return True
+        image = f"initramfs-{kernel}-vbios-{path.stem.removeprefix(prefix)}.img"
+        try:
+            base = self._base_entry(kernel, config)
+            return follows_normal_options(data, base.read_bytes(), kernel, image,
+                                          **(self._bls_options(config) if config else {}))
+        except (LifecycleError, OSError):
+            return False
+
+    def _normal_follows_ready(self, entry, fleet, config):
+        """The normal entry is still the base of the READY entry, a Fedora options rewrite aside.
+
+        Its fingerprint is refreshed at every commit. In between, grub2-mkconfig or grubby can
+        rewrite its options line together with the READY entry's (see follows_normal_options).
+        """
+        last = fleet.get("last_ready") or {}
+        kernel, name = last.get("kernel"), last.get("entry", "")
+        managed = f"/boot/loader/entries/{name}.conf"
+        sha256 = next((record["sha256"] for record in last.get("boot_files", []) if record["path"] == managed), None)
+        if not kernel or not sha256 or not name.startswith(f"vbios-{kernel}-"):
+            return False
+        try:
+            token(name, "last ready entry")
+            path = self.path(managed)
+            self.trusted(path)
+            image = f"initramfs-{kernel}-vbios-{name.removeprefix(f'vbios-{kernel}-')}.img"
+            return (self._managed_entry_matches(path, sha256, kernel, config)
+                    and follows_normal_options(path.read_bytes(), entry.read_bytes(), kernel, image,
+                                               **self._bls_options(config)))
+        except (LifecycleError, OSError):
+            return False
+
     def _fallback(self, config, fleet):
         fallback = fleet.get("normal_fallback", {"entry": config.fallback_entry,
                                                 "sha256": config.raw["fallback_sha256"], "boot_files": config.raw["fallback_files"]})
@@ -328,7 +426,7 @@ class Reconciler:
             for record in last["boot_files"]:
                 protected = self.path(record["path"])
                 self.trusted(protected)
-                if hash_file(protected) != record["sha256"]:
+                if not self._managed_entry_matches(protected, record["sha256"], last["kernel"], config):
                     raise LifecycleError("last ready boot artifact changed; cannot use it as fallback")
         elif hash_file(path) != fallback["sha256"]:
             raise LifecycleError("enrolled normal fallback BLS changed or missing")
@@ -350,7 +448,7 @@ class Reconciler:
             if (not isinstance(value, str) or any(ord(character) < 32 or ord(character) > 126 for character in value)
                     or any(character in value for character in (";", "`", "\\")) or "$(" in value):
                 raise LifecycleError(f"unsafe GRUB option variable {name}")
-            if "nvidia.NVreg_Registry" in value or "RmLinuxVbiosOverride" in value:
+            if nvidia_activation(value):
                 raise LifecycleError(f"GRUB option variable {name} contains foreign VBIOS activation")
             for match in re.finditer(pattern, value):
                 if (match[1] or match[2]) not in variables:
@@ -417,7 +515,7 @@ class Reconciler:
             for record in last["boot_files"]:
                 path = self.path(record["path"])
                 self.trusted(path)
-                if hash_file(path) != record["sha256"]:
+                if not self._managed_entry_matches(path, record["sha256"], last["kernel"], config, repair=True):
                     raise LifecycleError("last ready boot artifact changed; cannot use it as fallback")
             target = token(last["entry"], "last ready entry")
         else:
@@ -521,7 +619,7 @@ class Reconciler:
             return {"state": "preserved", "reason": "foreign or unrelated GRUB default", "entry": current}
         entry = self.path(f"/boot/loader/entries/{token(normal['entry'], 'normal entry')}.conf")
         self.trusted(entry)
-        if hash_file(entry) != normal["sha256"]:
+        if hash_file(entry) != normal["sha256"] and not self._normal_follows_ready(entry, fleet, config):
             raise LifecycleError("normal recovery BLS changed; disable selection requires review")
         kernel, _ = parse_bls(entry.read_bytes(), **self._bls_options(config))
         names = {f"/boot/vmlinuz-{kernel}", f"/boot/initramfs-{kernel}.img"}
@@ -608,7 +706,8 @@ class Reconciler:
         except (LifecycleError, OSError, KeyError, TypeError, ValueError):
             return False
         return bool(record) and record["state"] != "removed" and all(
-            self.path(name).is_file() and hash_file(self.path(name)) == sha256 for name, sha256 in record["files"].items())
+            self.path(name).is_file() and self._managed_entry_matches(self.path(name), sha256, record["kernel"])
+            for name, sha256 in record["files"].items())
 
     def _publish_boot(self, plan, config, fleet, kernel, workspace, journal, targets):
         if fleet.get("last_ready", {}).get("entry") == plan["entry"] or self._retained_generation(plan["entry"]):
@@ -865,8 +964,39 @@ class Reconciler:
         journal["phase"] = "rolled-back"
         json_write(self.state / "transaction.json", journal)
 
+    def _prune_kernel_modules(self, kernel, deployment):
+        """Hash-owned override modules of a removed kernel, then the directories this leaves empty.
+
+        The kernel package removes its own tree but not updates/vbios-override. Nothing is
+        deleted while the package still ships a vmlinuz there, or if any file in the directory
+        is not a recorded module with the recorded bytes. Returns (done, warnings): until done,
+        the caller keeps the kernel's record, the only proof of ownership for a later run or a
+        reinstall of that kernel. Firmware payloads are per driver version and not touched here.
+        """
+        directory = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override")
+        if self.path(f"/usr/lib/modules/{kernel}/vmlinuz").exists():
+            return False, []
+        if not directory.exists():
+            return True, []
+        self.trusted(directory)
+        owned = {record["path"]: record["after_sha256"] for record in deployment
+                 if record["path"].startswith(f"/usr/lib/modules/{kernel}/updates/vbios-override/")}
+        members = sorted(directory.iterdir())
+        for member in members:
+            self.trusted(member)
+            if not member.is_file() or owned.get("/" + str(member.relative_to(self.root))) != hash_file(member):
+                return False, [f"{kernel}: override modules left in place, unowned or changed file {member.name}"]
+        for member in members:
+            member.unlink()
+        for path in (directory, directory.parent, directory.parent.parent):
+            try:
+                path.rmdir()
+            except OSError:
+                break
+        return True, []
+
     def _prune_removed_kernels(self):
-        """Delete only hash-owned boot artifacts whose kernel image was removed."""
+        """Delete only hash-owned boot artifacts and modules whose kernel image was removed."""
         fleet = self._json(self.state / "fleet.json")
         environment = self.ops.grub_environment()
         protected = {environment.get(name) for name in ("saved_entry", "next_entry", "prev_saved_entry")}
@@ -883,12 +1013,15 @@ class Reconciler:
                 for record in boot_records:
                     path = self.path(record["path"])
                     self.trusted(path, missing=True)
-                    if path.exists() and hash_file(path) != record["after_sha256"]:
+                    if path.exists() and not self._managed_entry_matches(path, record["after_sha256"], kernel):
                         raise LifecycleError("stale managed boot artifact changed externally")
                 for record in boot_records:
                     self.path(record["path"]).unlink(missing_ok=True)
-                del fleet["kernels"][kernel]
-                changed = True
+                done, problems = self._prune_kernel_modules(kernel, ready["deployment"])
+                warnings.extend(problems)
+                if done:
+                    del fleet["kernels"][kernel]
+                    changed = True
             except (LifecycleError, OSError) as exc:
                 warnings.append(f"{kernel}: {exc}")
         if changed:
@@ -919,7 +1052,7 @@ class Reconciler:
             for record in status["deployment"]:
                 path = self.path(record["path"])
                 self.trusted(path)
-                if hash_file(path) != record["after_sha256"]:
+                if not self._managed_entry_matches(path, record["after_sha256"], kernel):
                     return False
             for name in status.get("module_metadata", {}):
                 expected = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}")

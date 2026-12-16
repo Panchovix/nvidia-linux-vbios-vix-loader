@@ -4,6 +4,7 @@ import copy
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -1083,6 +1084,195 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.bls(OLD).read_bytes(), normal)
         self.assertTrue((self.root / f"boot/loader/entries/{new['entry']}.conf").exists())
 
+    def tuned_entries(self):
+        for kernel in (OLD, NEW):
+            atomic_write(self.bls(kernel), self.bls(kernel).read_bytes().replace(
+                b"options root=UUID=test ro quiet\n", b"options root=UUID=test ro quiet $tuned_params\n"))
+        self.config["fallback_sha256"] = digest(self.bls(OLD).read_bytes())
+        self.write_config()
+
+    def mkconfig(self, cmdline="root=UUID=test ro quiet"):
+        # Fedora 10_linux update_bls_cmdline: every BLS file gets
+        # "options root=... ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}".
+        for path in (self.root / "boot/loader/entries").glob("*.conf"):
+            atomic_write(path, re.sub(rb"(?m)^options.*$", f"options {cmdline} ".encode(), path.read_bytes()))
+
+    def tuned_kernel_install(self):
+        # TuneD 92-tuned.install re-adds the variable to <machine-id>-*.conf only (normal-* here).
+        for path in (self.root / "boot/loader/entries").glob("normal-*.conf"):
+            if b"$tuned_params" not in path.read_bytes():
+                atomic_write(path, re.sub(rb"(?m)^(options .*)$", rb"\1 $tuned_params", path.read_bytes()))
+
+    def test_mkconfig_rewrite_of_the_ready_entry_is_repaired_before_a_new_kernel(self):
+        self.tuned_entries()
+        ready = self.worker.reconcile(NEW)
+        managed = self.root / f"boot/loader/entries/{ready['entry']}.conf"
+        published = managed.read_bytes()
+        self.assertIn(b"quiet $tuned_params\n", published)
+        # A TuneD update touched /etc/default/grub, so 20-grub.install ran grub2-mkconfig.
+        self.mkconfig()
+        self.add_kernel(NEXT)
+        self.tuned_kernel_install()
+        rewritten = managed.read_bytes()
+        self.assertNotIn(b"$tuned_params", rewritten)
+        self.ops.environment["saved_entry"] = "normal-" + NEXT
+        # Read-only paths (dry run, status) accept the entry without writing to /boot.
+        self.worker.reconcile(NEXT, dry_run=True)
+        self.assertEqual(managed.read_bytes(), rewritten)
+        # The hook-time guard restores the published bytes and keeps READY as the default,
+        # even when relabelling the repaired file fails.
+        self.ops.fault = "labels"
+        self.assertEqual(self.worker.guard_default(), ready["entry"])
+        self.ops.fault = None
+        self.assertEqual(managed.read_bytes(), published)
+        self.assertEqual(self.ops.environment["saved_entry"], ready["entry"])
+        following = self.worker.reconcile(NEXT)
+        self.assertEqual(self.ops.environment["saved_entry"], following["entry"])
+        self.assertIn(b"$tuned_params", (self.root / f"boot/loader/entries/{following['entry']}.conf").read_bytes())
+
+    def test_command_line_update_on_every_entry_keeps_the_ready_default(self):
+        ready = self.worker.reconcile(NEW)
+        managed = self.root / f"boot/loader/entries/{ready['entry']}.conf"
+        # The user added a parameter to GRUB_CMDLINE_LINUX (or ran grubby --update-kernel=ALL).
+        self.mkconfig("root=UUID=test ro quiet pci=realloc")
+        changed = managed.read_bytes()
+        self.add_kernel(NEXT)
+        self.ops.environment["saved_entry"] = "normal-" + NEXT
+        self.assertEqual(self.worker.guard_default(), ready["entry"])
+        self.assertEqual(managed.read_bytes(), changed)
+        self.assertTrue(self.worker._ready_artifacts_intact(self.status(NEW), NEW))
+        following = self.worker.reconcile(NEXT)
+        self.assertEqual(self.ops.environment["saved_entry"], following["entry"])
+
+    def test_other_managed_entry_changes_still_block(self):
+        ready = self.worker.reconcile(NEW)
+        managed = self.root / f"boot/loader/entries/{ready['entry']}.conf"
+        published = managed.read_bytes()
+        self.add_kernel(NEXT)
+        for edit in (
+                # Options changed in the managed entry only, not in the normal one.
+                lambda: published.replace(b"ro quiet", b"ro quiet init=/bin/sh"),
+                # Options rewritten as grub2-mkconfig does, plus another line edited.
+                lambda: re.sub(rb"(?m)^options.*$", b"options root=UUID=test ro quiet ",
+                               published).replace(b"(VBIOS override)", b"(edited)")):
+            atomic_write(managed, edit())
+            self.ops.environment["saved_entry"] = "normal-" + NEXT
+            with self.assertRaisesRegex(LifecycleError, "last ready boot artifact changed"):
+                self.worker.reconcile(NEXT)
+            self.assertEqual(self.ops.environment["saved_entry"], "normal-" + NEXT)
+        self.assertEqual(self.ops.builds, 1)
+
+    def test_removed_kernel_with_mkconfig_rewrite_is_still_pruned(self):
+        self.tuned_entries()
+        old = self.worker.reconcile(OLD)
+        self.worker.reconcile(NEW)
+        self.mkconfig()
+        self.tuned_kernel_install()
+        (self.root / f"boot/vmlinuz-{OLD}").unlink()
+        self.bls(OLD).unlink()
+        self.worker.reconcile(NEW)
+        self.assertFalse((self.root / f"boot/loader/entries/{old['entry']}.conf").exists())
+        self.assertFalse((self.root / f"boot/initramfs-{OLD}-vbios-{old['entry'].rsplit('-', 1)[1]}.img").exists())
+        self.assertFalse(self.status(NEW).get("cleanup_warnings"))
+
+    def test_disable_accepts_a_normal_entry_rewritten_with_the_ready_entry(self):
+        self.tuned_entries()
+        ready = self.worker.reconcile(NEW)
+        normal = self.bls(NEW).read_bytes()
+        self.mkconfig()
+        self.tuned_kernel_install()
+        rewritten = self.bls(NEW).read_bytes()
+        self.assertNotEqual(rewritten, normal)
+        # Changes the READY entry does not share still need review.
+        for edit in (rewritten.replace(b"ro quiet", b"ro quiet pci=realloc"),
+                     rewritten.replace(b"title Fedora", b"title Edited")):
+            atomic_write(self.bls(NEW), edit)
+            with self.assertRaisesRegex(LifecycleError, "normal recovery BLS changed"):
+                self.worker.restore_normal_default()
+            self.assertEqual(self.ops.environment["saved_entry"], ready["entry"])
+        # A normal entry of another kernel never stands in for this one.
+        atomic_write(self.bls(NEW), self.bls(OLD).read_bytes())
+        with self.assertRaisesRegex(LifecycleError, "normal recovery BLS changed"):
+            self.worker.restore_normal_default()
+        atomic_write(self.bls(NEW), rewritten)
+        self.assertEqual(self.worker.restore_normal_default(), {"state": "normal", "entry": "normal-" + NEW})
+        # A real command-line change applied to every entry is accepted too.
+        self.ops.environment["saved_entry"] = ready["entry"]
+        self.mkconfig("root=UUID=test ro quiet rhgb")
+        self.assertEqual(self.worker.restore_normal_default(), {"state": "normal", "entry": "normal-" + NEW})
+
+    def test_documented_recovery_after_an_upgrade_left_a_driverless_default(self):
+        # An older loader blocked on the rewrite and the upgrade made the new kernel's normal entry the default.
+        self.tuned_entries()
+        self.worker.reconcile(OLD)
+        self.mkconfig()
+        self.tuned_kernel_install()
+        self.ops.environment["saved_entry"] = "normal-" + NEW
+        # From the previous kernel's override boot: disable leaves that foreign default alone...
+        self.config["enabled"] = False
+        self.write_config()
+        self.assertEqual(self.worker.restore_normal_default()["state"], "preserved")
+        # ...then enroll again and reconcile --select-default, which makes an override entry the default.
+        self.config.update(enabled=True, fallback_sha256=digest(self.bls(OLD).read_bytes()))
+        self.write_config()
+        again = self.worker.reconcile(OLD, select_default=True)
+        self.assertEqual(self.ops.environment["saved_entry"], again["entry"])
+        # The automatic rebuild then builds the new kernel and selects it.
+        following = self.worker.reconcile(NEW)
+        self.assertEqual(self.ops.environment["saved_entry"], following["entry"])
+
+    def test_dashed_nvreg_parameter_counts_as_activation(self):
+        from nvidia_vbios.lifecycle.engine import parse_bls
+        from nvidia_vbios.lifecycle.security import nvidia_activation
+        # The kernel treats - and _ in parameter names as the same character.
+        for options in ("quiet nvidia.NVreg-RegistryDwords=RmFoo=1", "nvidia.NVreg_Registry-DwordsPerDevice=x",
+                        'quiet nvidia."NVreg_RegistryDwords=RmFoo=1"', "quiet RmLinuxVbiosOverride=2"):
+            self.assertTrue(nvidia_activation(options), options)
+        self.assertFalse(nvidia_activation("root=UUID=e48f465a-c88f-48d8 ro quiet nvidia-drm.modeset=1"))
+        entry = self.bls(NEW).read_bytes().replace(b"ro quiet", b"ro quiet nvidia.NVreg-RegistryDwords=Foo=1")
+        with self.assertRaisesRegex(LifecycleError, "NVIDIA activation"):
+            parse_bls(entry)
+        ready = self.worker.reconcile(NEW)
+        self.ops.environment["tuned_params"] = "nvidia.NVreg-RegistryDwords=Foo=1"
+        with self.assertRaisesRegex(LifecycleError, "tuned_params.*activation"):
+            self.worker.restore_normal_default()
+        self.assertEqual(self.ops.environment["saved_entry"], ready["entry"])
+
+    def test_removed_kernel_override_modules_are_pruned_when_hash_owned(self):
+        self.worker.reconcile(OLD)
+        self.worker.reconcile(NEW)
+        self.assertTrue((self.root / f"usr/lib/modules/{OLD}/updates/vbios-override/nvidia.ko").exists())
+        (self.root / f"boot/vmlinuz-{OLD}").unlink()
+        result = self.worker.reconcile(NEW)
+        self.assertFalse((self.root / f"usr/lib/modules/{OLD}").exists())
+        self.assertTrue((self.root / f"usr/lib/modules/{NEW}/updates/vbios-override/nvidia.ko").exists())
+        self.assertFalse(result.get("cleanup_warnings"))
+
+    def test_removed_kernel_modules_stay_with_a_foreign_file_or_an_installed_package(self):
+        self.worker.reconcile(OLD)
+        self.worker.reconcile(NEW)
+        modules = self.root / f"usr/lib/modules/{OLD}/updates/vbios-override"
+        atomic_write(modules / "foreign.ko", b"NOT RECORDED")
+        (self.root / f"boot/vmlinuz-{OLD}").unlink()
+        result = self.worker.reconcile(NEW)
+        self.assertTrue((modules / "nvidia.ko").exists())
+        self.assertTrue(any("override modules left in place" in warning for warning in result["cleanup_warnings"]))
+        fleet = lambda: json.loads((self.root / STATE.lstrip("/") / "fleet.json").read_text())["kernels"]
+        # The record stays: it is the only proof of ownership for a later run.
+        self.assertIn(OLD, fleet())
+        (modules / "foreign.ko").unlink()
+        self.worker.reconcile(NEW)
+        self.assertFalse((self.root / f"usr/lib/modules/{OLD}").exists())
+        self.assertNotIn(OLD, fleet())
+        # The kernel package still ships its vmlinuz under /usr/lib/modules: not removed yet.
+        self.add_kernel(NEXT)
+        self.worker.reconcile(NEXT)
+        atomic_write(self.root / f"usr/lib/modules/{NEW}/vmlinuz", b"KERNEL PACKAGE STILL INSTALLED")
+        (self.root / f"boot/vmlinuz-{NEW}").unlink()
+        self.worker.reconcile(NEXT)
+        self.assertTrue((self.root / f"usr/lib/modules/{NEW}/updates/vbios-override/nvidia.ko").exists())
+        self.assertIn(NEW, fleet())
+
     @unittest.skipUnless(os.geteuid() == 0, 'command paths are checked for root ownership')
     def test_real_runner_has_clean_environment_and_never_invokes_shell(self):
         from unittest.mock import patch, MagicMock
@@ -1617,6 +1807,50 @@ class LifecycleTests(unittest.TestCase):
     def test_alternate_root_cannot_accidentally_execute_host_commands(self):
         with self.assertRaisesRegex(LifecycleError, "injected operations"):
             Reconciler(self.root)
+
+
+class FedoraOptionsRewriteTests(unittest.TestCase):
+    """Pure checks for the BLS options line Fedora rewrites in every entry."""
+    BASE = (f"title Fedora {NEW}\nversion {NEW}\nlinux /vmlinuz-{NEW}\ninitrd /initramfs-{NEW}.img $tuned_initrd\n"
+            "options root=UUID=x ro quiet $tuned_params\ngrub_class fedora\n\n").encode()
+    IMAGE = f"initramfs-{NEW}-vbios-0123456789abcdef0123.img"
+
+    def managed(self):
+        from nvidia_vbios.lifecycle.engine import managed_bls
+        return managed_bls(self.BASE, NEW, self.IMAGE)
+
+    def test_tuned_repair_restores_the_published_bytes_only(self):
+        from nvidia_vbios.lifecycle.engine import tuned_params_repair
+        published = self.managed()
+        rewritten = published.replace(b"quiet $tuned_params\n", b"quiet \n")
+        self.assertEqual(tuned_params_repair(rewritten), published)
+        self.assertIsNone(tuned_params_repair(published))
+        self.assertIsNone(tuned_params_repair(rewritten.replace(b"title", b"options x\ntitle")))
+        self.assertNotEqual(digest(tuned_params_repair(rewritten.replace(b"quiet \n", b"quiet pci=realloc \n"))),
+                            digest(published))
+
+    def test_options_must_follow_the_normal_entry(self):
+        from nvidia_vbios.lifecycle.engine import follows_normal_options
+        published = self.managed()
+        rewritten = published.replace(b"quiet $tuned_params", b"quiet ")
+        self.assertTrue(follows_normal_options(rewritten, self.BASE, NEW, self.IMAGE))
+        self.assertTrue(follows_normal_options(published.replace(b"quiet $tuned_params", b"quiet  $tuned_params"),
+                                               self.BASE, NEW, self.IMAGE))
+        other = f"initramfs-{NEW}-vbios-ffffffffffffffffffff-aaaaaaaaaaaa.img".encode()
+        for changed in (published.replace(b"quiet $tuned_params", b"quiet init=/bin/sh"),
+                        rewritten.replace(b"(VBIOS override)", b"(edited)"),
+                        rewritten.replace(self.IMAGE.encode(), f"initramfs-{NEW}.img".encode()),
+                        rewritten.replace(self.IMAGE.encode(), other),  # another retained generation
+                        rewritten.replace(b"$tuned_initrd", b"/extra.img"),
+                        rewritten + b"options again\n",
+                        rewritten.replace(b"\n", b"\r\n"),
+                        rewritten.replace(b"ro quiet", b"ro\x1fquiet"),  # one argument for the kernel
+                        rewritten.replace(b"ro quiet", "ro\u00a0quiet".encode()),
+                        rewritten.replace(b"quiet ", b"quiet nvidia.NVreg_RegistryDwords=RmLinuxVbiosOverride=1 ")):
+            self.assertFalse(follows_normal_options(changed, self.BASE, NEW, self.IMAGE), changed)
+        normal = self.BASE.replace(b"quiet $tuned_params", b"quiet pci=realloc")
+        self.assertTrue(follows_normal_options(published.replace(b"quiet $tuned_params", b"quiet pci=realloc "),
+                                               normal, NEW, self.IMAGE))
 
 
 if __name__ == "__main__":
