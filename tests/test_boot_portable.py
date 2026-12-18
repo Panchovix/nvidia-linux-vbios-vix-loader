@@ -513,6 +513,49 @@ class PortableBootTests(unittest.TestCase):
         with self.assertRaisesRegex(LifecycleError, 'ambiguous GRUB image path'):
             self.adapter().discover(KERNEL)
 
+    def test_rolling_kernel_accepts_pe_authenticode_signed_copy(self):
+        from nvidia_vbios.lifecycle.boot import pe_content_digest, pe_images_match
+        opt_size = 240  # Standard PE32+ optional header with 16 data directories
+        unsigned = bytearray(0x80 + 24 + opt_size + 40)
+        unsigned[:2] = b'MZ'
+        struct.pack_into('<I', unsigned, 0x3C, 0x80)
+        unsigned[0x80:0x84] = b'PE\0\0'
+        struct.pack_into('<H', unsigned, 0x86, 1)
+        struct.pack_into('<H', unsigned, 0x94, opt_size)
+        struct.pack_into('<H', unsigned, 0x98, 0x20B)
+        struct.pack_into('<I', unsigned, 0x98 + 108, 16)
+        unsigned.extend(b'kernel-payload-7.3.9' * 8)
+
+        # Simulate in-place PE Authenticode signing (e.g. sbctl / sbsign):
+        # update PE checksum, set IMAGE_DIRECTORY_ENTRY_SECURITY, append cert table.
+        pe_off = 0x80
+        opt_off = pe_off + 24
+        dd_off = opt_off + 112
+        signed = bytearray(unsigned)
+        if len(signed) % 8:
+            signed.extend(b'\x00' * (8 - len(signed) % 8))
+        cert_off = len(signed)
+        cert_blob = b'\x30\x82\x00\x10' + b'\xAB' * 16
+        signed.extend(cert_blob)
+        struct.pack_into('<I', signed, opt_off + 64, 0x12345678)
+        struct.pack_into('<II', signed, dd_off + 4 * 8, cert_off, len(cert_blob))
+
+        self.assertTrue(pe_images_match(bytes(unsigned), bytes(signed)))
+        self.assertEqual(pe_content_digest(bytes(unsigned)), pe_content_digest(bytes(signed)))
+
+        tampered = bytearray(signed)
+        tampered[cert_off - 4] ^= 0xFF
+        self.assertFalse(pe_images_match(bytes(unsigned), bytes(tampered)))
+
+        self.write(f'/usr/lib/modules/{KERNEL}/pkgbase', b'linux\n')
+        self.write(f'/usr/lib/modules/{KERNEL}/vmlinuz', bytes(unsigned))
+        self.write('/efi/vmlinuz-linux', bytes(signed))
+        self.write('/efi/initramfs-linux.img', b'initrd')
+        self.write('/efi/loader/entries/linux.conf',
+                   b'title Arch Linux\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=UUID=reviewed rw\n')
+        entry = self.adapter('systemd-boot', esp='/efi', kernel_package='linux').discover(KERNEL)
+        self.assertEqual(entry.kernel_path, '/efi/vmlinuz-linux')
+
 
 if __name__ == '__main__':
     unittest.main()

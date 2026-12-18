@@ -26,6 +26,47 @@ _GRUB_LOADER_PATH = re.compile(r"/[A-Za-z0-9_./+@-]+")
 UKI_GENERATIONS = "/var/lib/nvidia-vbios/lifecycle/uki-generations"
 
 
+def pe_content_digest(data: bytes) -> str | None:
+    """SHA-256 of a PE/COFF image excluding Authenticode checksum and certificate table."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return None
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset + 24 > len(data) or data[pe_offset:pe_offset + 4] != b"PE\x00\x00":
+        return None
+    opt_offset = pe_offset + 24
+    opt_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
+    if opt_offset + opt_size > len(data) or opt_size < 96:
+        return None
+    magic = struct.unpack_from("<H", data, opt_offset)[0]
+    if magic == 0x10B:  # PE32
+        dd_offset = opt_offset + 96
+    elif magic == 0x20B:  # PE32+
+        dd_offset = opt_offset + 112
+    else:
+        return None
+    checksum_offset = opt_offset + 64
+    cert_entry_offset = dd_offset + 4 * 8
+    if cert_entry_offset + 8 > opt_offset + opt_size:
+        return None
+    cert_offset, cert_size = struct.unpack_from("<II", data, cert_entry_offset)
+    if cert_size and (cert_offset < opt_offset + opt_size or cert_offset + cert_size > len(data)):
+        return None
+    end = cert_offset if cert_size else len(data)
+    h = hashlib.sha256()
+    h.update(data[:checksum_offset])
+    h.update(data[checksum_offset + 4:cert_entry_offset])
+    h.update(data[cert_entry_offset + 8:end].rstrip(b"\x00"))
+    return h.hexdigest()
+
+
+def pe_images_match(first: bytes, second: bytes) -> bool:
+    """Compare two kernel images, tolerating in-place PE Authenticode signing (e.g. sbctl)."""
+    if first == second:
+        return True
+    first_digest = pe_content_digest(first)
+    return first_digest is not None and first_digest == pe_content_digest(second)
+
+
 def entry_identity(value: str, backend: str = "grub") -> str:
     """Validate menu selectors separately from filesystem/artifact tokens."""
     if not isinstance(value, str) or backend not in _BACKENDS:
@@ -395,9 +436,10 @@ class BootAdapter:
                 token(value, "kernel package base")
                 if name == f"vmlinuz-{value}":
                     # A pkgbase is not proof that a rolling /boot image still
-                    # matches this module version. Require the installed copy.
+                    # matches this module version. Require the installed copy
+                    # (tolerating in-place PE Authenticode signing such as sbctl).
                     source = self.path(f"{modules}/{kernel}/vmlinuz", missing=True)
-                    if not source.exists() or source.read_bytes() != self._read(kernel_path):
+                    if not source.exists() or not pe_images_match(source.read_bytes(), self._read(kernel_path)):
                         raise LifecycleError("rolling kernel image does not match the requested installed kernel")
                     return True
         return bool(version)
