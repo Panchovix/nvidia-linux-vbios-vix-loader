@@ -364,6 +364,13 @@ expanded GPU count merely by downloading this repository.
   `sudo ./nvbios system install --repository "$PWD"`, then follow "If you already ran `disable`" under
   [Add a GPU to an existing setup](#add-a-gpu-to-an-existing-setup) with the same files. Then
   `sudo nvbios system reconcile` builds the new kernel; reboot when `sudo nvbios system status` shows it ready.
+- **Secure Boot with sbctl or sbsign** (Arch, CachyOS and others): their hooks sign kernel images in place, both
+  `/boot/vmlinuz-<pkgbase>` and the copies the loader publishes under `nvidia-vbios/`. Since 0.1.10 the loader
+  compares kernel images without their signature (the certificate table, its header entry and the header checksum),
+  so re-signing no longer stops a kernel update with `VBIOS_BLOCKED: rolling kernel image does not match the
+  requested installed kernel` or `last ready boot artifact changed`. A copy published by 0.1.9 or older, which
+  recorded only its raw hash, is accepted when removing the signature gives back exactly the recorded bytes. Any
+  other change to a kernel image still stops it. Contributed by Blank517.
 - **Driver updates** (`.run` installs): run `sudo nvbios system pre-install` before removing the old driver,
   install the new driver, then register the matching unpatched source of the new version:
 

@@ -26,8 +26,11 @@ _GRUB_LOADER_PATH = re.compile(r"/[A-Za-z0-9_./+@-]+")
 UKI_GENERATIONS = "/var/lib/nvidia-vbios/lifecycle/uki-generations"
 
 
-def pe_content_digest(data: bytes) -> str | None:
-    """SHA-256 of a PE/COFF image excluding Authenticode checksum and certificate table."""
+def _pe_layout(data: bytes):
+    """(CheckSum offset, certificate directory entry offset, certificate table offset, size) of a PE/COFF image.
+
+    None unless the image has a certificate directory entry and its certificate table, if any, ends the file.
+    """
     if len(data) < 0x40 or data[:2] != b"MZ":
         return None
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
@@ -53,6 +56,15 @@ def pe_content_digest(data: bytes) -> str | None:
     cert_offset, cert_size = struct.unpack_from("<II", data, cert_entry_offset)
     if cert_size and (cert_offset < opt_offset + opt_size or cert_offset + cert_size != len(data)):
         return None
+    return checksum_offset, cert_entry_offset, cert_offset, cert_size
+
+
+def pe_content_digest(data: bytes) -> str | None:
+    """SHA-256 of a PE/COFF image excluding Authenticode checksum and certificate table."""
+    layout = _pe_layout(data)
+    if layout is None:
+        return None
+    checksum_offset, cert_entry_offset, cert_offset, cert_size = layout
     end = cert_offset if cert_size else len(data)
     h = hashlib.sha256()
     h.update(data[:checksum_offset])
@@ -62,6 +74,30 @@ def pe_content_digest(data: bytes) -> str | None:
     if pad:
         h.update(b"\x00" * pad)
     return h.hexdigest()
+
+
+def pe_signed_from(data: bytes, sha256: str) -> bool:
+    """Whether a signed PE/COFF image is the image hashed as sha256 with a signature added in place.
+
+    Records written before pe_sha256 existed (0.1.9 and older) hold only the raw hash of an unsigned copy.
+    Removing the certificate table, its directory entry and up to 7 zero bytes of alignment padding must give
+    back exactly those bytes, with the CheckSum the signer may have rewritten either zero (as unsigned kernels
+    ship) or unchanged.
+    """
+    layout = _pe_layout(data)
+    if layout is None or not layout[3]:
+        return False
+    checksum_offset, cert_entry_offset, cert_offset, _ = layout
+    base = bytearray(data[:cert_offset])
+    base[cert_entry_offset:cert_entry_offset + 8] = bytes(8)
+    for checksum in dict.fromkeys((bytes(4), bytes(base[checksum_offset:checksum_offset + 4]))):
+        base[checksum_offset:checksum_offset + 4] = checksum
+        for pad in range(8):
+            if pad and base[cert_offset - pad] != 0:
+                break
+            if digest(bytes(base[:cert_offset - pad])) == sha256:
+                return True
+    return False
 
 
 def pe_file_digest(path: Path) -> str | None:
@@ -81,17 +117,27 @@ def pe_images_match(first: bytes, second: bytes) -> bool:
 
 
 def boot_file_matches(target: Path | bytes, record: dict) -> bool:
-    """Match a boot artifact against its recorded sha256 or optional pe_sha256."""
+    """Match a boot artifact against its recorded sha256 or optional pe_sha256.
+
+    A record without pe_sha256 (written by 0.1.9 or older) also matches a copy that a hook such as sbctl signed in
+    place after publication, when removing that signature gives back the recorded bytes (pe_signed_from).
+    """
     expected = record["sha256"]
     pe_sha256 = record.get("pe_sha256")
     if isinstance(target, (bytes, bytearray, memoryview)):
         raw = bytes(target)
         if digest(raw) == expected:
             return True
-        return bool(pe_sha256) and pe_content_digest(raw) == pe_sha256
-    if hash_file(target) == expected:
-        return True
-    return bool(pe_sha256) and pe_file_digest(target) == pe_sha256
+    else:
+        if hash_file(target) == expected:
+            return True
+        with target.open("rb") as handle:
+            if handle.read(2) != b"MZ":
+                return False
+        raw = target.read_bytes()
+    if pe_sha256:
+        return pe_content_digest(raw) == pe_sha256
+    return pe_signed_from(raw, expected)
 
 
 def entry_identity(value: str, backend: str = "grub") -> str:

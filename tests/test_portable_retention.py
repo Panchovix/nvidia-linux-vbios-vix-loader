@@ -410,6 +410,37 @@ class PortableRetentionTests(unittest.TestCase):
             with self.assertRaisesRegex(LifecycleError, 'invalid or duplicate portable retention file'):
                 self.prune(keep=2)
 
+    def test_legacy_records_allow_retiring_a_copy_signed_in_place(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        fleet = self.setup('systemd-boot', count=4)
+        originals = {}
+        for index, (entry, record) in enumerate(fleet['boot_generations'].items()):
+            unsigned = pe32plus_kernel(f'LEGACY PE KERNEL {index}'.encode() * 4 + b'xyz')
+            originals[entry] = unsigned
+            for item in record['files']:
+                if item['path'].endswith('/vmlinuz'):
+                    atomic_write(self.worker.path(item['path']), unsigned)
+                    item['sha256'] = digest(unsigned)
+                    item.pop('pe_sha256', None)
+        json_write(self.worker.state / 'fleet.json', fleet)
+
+        entries = list(fleet['boot_generations'])
+        oldest, second = entries[0], entries[1]
+        def kernel_copy(entry):
+            return next(item['path'] for item in fleet['boot_generations'][entry]['files'] if item['path'].endswith('/vmlinuz'))
+        atomic_write(self.worker.path(kernel_copy(oldest)), authenticode_sign(originals[oldest]))
+        result = self.prune(keep=3)
+        self.assertEqual((result['state'], result['removed'], result['warnings']), ('complete', [oldest], []))
+        self.assertFalse(self.worker.path(kernel_copy(oldest)).exists())
+
+        tampered = bytearray(authenticode_sign(originals[second]))
+        tampered[len(originals[second]) - 4] ^= 0xFF
+        atomic_write(self.worker.path(kernel_copy(second)), bytes(tampered))
+        blocked = self.prune(keep=2)
+        self.assertEqual((blocked['state'], blocked['removed']), ('deferred', []))
+        self.assertTrue(any('changed externally' in warning for warning in blocked['warnings']), blocked)
+        self.assertTrue(self.worker.path(kernel_copy(second)).exists())
+
 
 if __name__ == '__main__':
     unittest.main()

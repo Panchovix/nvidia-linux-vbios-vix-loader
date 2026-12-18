@@ -945,6 +945,45 @@ menuentry 'CachyOS Linux' --class cachyos --id 'cachyos-grub' {{
         with self.assertRaisesRegex(LifecycleError, 'last ready boot artifact changed'):
             self.worker.reconcile(self.new)
 
+    def test_legacy_ready_record_accepts_copy_signed_after_publication(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        self.setup_profile('systemd-boot', rolling=True)
+        images = {}
+        for kernel in (self.old, self.new):
+            images[kernel] = pe32plus_kernel(('REVIEWED PE KERNEL ' + kernel).encode() + b'xyz')
+            self.write(f'/usr/lib/modules/{kernel}/pkgbase', b'linux-cachyos\n')
+            self.write(f'/usr/lib/modules/{kernel}/vmlinuz', images[kernel])
+        # 0.1.9 published copies of an unsigned rolling image.
+        self.write('/efi/vmlinuz-linux-cachyos', images[self.old])
+        self.write('/efi/loader/entries/cachyos.conf',
+                   f'title CachyOS\nlinux /vmlinuz-linux-cachyos\ninitrd /intel-ucode.img\ninitrd /initramfs-linux-cachyos.img\noptions {OPTIONS}\n'.encode())
+        adapter = BootAdapter(self.root, self.config)
+        normal = adapter.fallback_record(adapter.discover(self.old, self.config['fallback_entry']))
+        self.config.update(normal_boot=normal, fallback_entry=normal['entry'],
+                           fallback_sha256=normal['sha256'], fallback_files=normal['boot_files'])
+        self.write_config()
+        self.ops = PortableFakeOperations(self.root, self.config, ARCH_PLATFORM)
+        self.worker = PortableReconciler(self.root, self.ops)
+        self.assertEqual(self.worker.reconcile(self.old)['state'], 'ready')
+
+        # Keep only raw hashes, as 0.1.9 recorded them, then let a hook sign the published copy in place.
+        fleet = self.fleet()
+        for item in (*fleet['last_ready']['boot_files'],
+                     *(item for record in fleet['boot_generations'].values() for item in record['files'])):
+            item.pop('pe_sha256', None)
+        json_write(self.root / STATE.lstrip('/') / 'fleet.json', fleet)
+        copy_path = next(item['path'] for item in fleet['last_ready']['boot_files'] if item['path'].endswith('/vmlinuz'))
+        target = self.root / copy_path.lstrip('/')
+        atomic_write(target, authenticode_sign(target.read_bytes()))
+
+        # The next kernel arrives signed; the old READY copy is still accepted as fallback.
+        self.write('/efi/vmlinuz-linux-cachyos', authenticode_sign(images[self.new]))
+        second = self.worker.reconcile(self.new)
+        self.assertEqual(second['state'], 'ready')
+        self.assertNotIn('cleanup_warnings', second)
+        newest = next(item for item in self.fleet()['last_ready']['boot_files'] if item['path'].endswith('/vmlinuz'))
+        self.assertIn('pe_sha256', newest)
+
 
 if __name__ == '__main__':
     unittest.main()

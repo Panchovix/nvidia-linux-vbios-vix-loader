@@ -376,6 +376,14 @@ amplía el límite del runtime o módulo que ya tenías instalado.
   [Agregar una GPU a una instalación existente](#agregar-una-gpu-a-una-instalación-existente) con los mismos
   archivos. Después `sudo nvbios system reconcile` compila el kernel nuevo; reinicia cuando
   `sudo nvbios system status` lo muestre listo.
+- **Secure Boot con sbctl o sbsign** (Arch, CachyOS y otras): sus hooks firman las imágenes del kernel en el mismo
+  archivo, tanto `/boot/vmlinuz-<pkgbase>` como las copias que el loader publica en `nvidia-vbios/`. Desde la 0.1.10
+  el loader compara las imágenes del kernel sin su firma (la tabla de certificados, su entrada en la cabecera y el
+  checksum de la cabecera), así que volver a firmarlas ya no detiene una actualización de kernel con
+  `VBIOS_BLOCKED: rolling kernel image does not match the requested installed kernel` o
+  `last ready boot artifact changed`. Una copia que publicó la 0.1.9 o anterior, que solo guardó su hash, se acepta
+  si al quitarle la firma quedan exactamente los bytes registrados. Cualquier otro cambio en una imagen del kernel la
+  sigue deteniendo. Aporte de Blank517.
 - **Driver** (instalación `.run`): ejecuta `sudo nvbios system pre-install` antes de quitar el driver anterior,
   instala el nuevo y registra el código fuente sin parchear de la nueva versión:
 

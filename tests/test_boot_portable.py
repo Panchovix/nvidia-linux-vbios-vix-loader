@@ -579,6 +579,50 @@ class PortableBootTests(unittest.TestCase):
         entry = self.adapter('systemd-boot', esp='/efi', kernel_package='linux').discover(KERNEL)
         self.assertEqual(entry.kernel_path, '/efi/vmlinuz-linux')
 
+    def test_legacy_record_accepts_only_a_signature_added_in_place(self):
+        from nvidia_vbios.lifecycle.boot import boot_file_matches, pe_signed_from
+        checksum_at = 0x98 + 64
+        # Records from 0.1.9 and older hold only the raw hash of the unsigned copy.
+        for payload in (b'kernel-payload-7.3.9' * 8 + b'abc', b'kernel-payload-7.3.9' * 8):
+            unsigned = pe32plus_kernel(payload)
+            sha = hashlib.sha256(unsigned).hexdigest()
+            record = {'path': '/efi/nvidia-vbios/generation/vmlinuz', 'sha256': sha}
+            signed = authenticode_sign(unsigned)
+            with self.subTest(padded=bool(len(unsigned) % 8)):
+                self.assertTrue(boot_file_matches(unsigned, record))
+                self.assertTrue(boot_file_matches(signed, record))
+                # A signer that keeps the CheckSum, and a later signature replacing the first.
+                kept = bytearray(signed)
+                struct.pack_into('<I', kept, checksum_at, 0)
+                self.assertTrue(boot_file_matches(bytes(kept), record))
+                self.assertTrue(boot_file_matches(authenticode_sign(unsigned, cert=b'\x30\x82\x00\x18' + b'\xCD' * 24),
+                                                  record))
+                # Any other change fails closed.
+                tampered = bytearray(signed)
+                tampered[len(unsigned) - 4] ^= 0xFF
+                self.assertFalse(boot_file_matches(bytes(tampered), record))
+                self.assertFalse(boot_file_matches(signed + b'\x00' * 8, record))
+                longer = {'path': record['path'], 'sha256': hashlib.sha256(unsigned + bytes(8)).hexdigest()}
+                self.assertFalse(boot_file_matches(signed, longer))
+                self.assertFalse(pe_signed_from(unsigned, sha))
+        # A nonzero CheckSum survives only if the signer kept it.
+        original = bytearray(pe32plus_kernel(b'kernel-with-checksum'))
+        struct.pack_into('<I', original, checksum_at, 0xCAFEBABE)
+        original = bytes(original)
+        record = {'path': '/efi/nvidia-vbios/generation/vmlinuz', 'sha256': hashlib.sha256(original).hexdigest()}
+        kept = bytearray(authenticode_sign(original))
+        struct.pack_into('<I', kept, checksum_at, 0xCAFEBABE)
+        self.assertTrue(boot_file_matches(bytes(kept), record))
+        self.assertFalse(boot_file_matches(authenticode_sign(original), record))
+        # Files on disk: a signed copy matches, a non-PE file is not read past its first bytes.
+        unsigned = pe32plus_kernel(b'path-payload')
+        self.write('/efi/vmlinuz-linux', authenticode_sign(unsigned))
+        self.write('/efi/initramfs-linux.img', b'initrd')
+        self.assertTrue(boot_file_matches(self.root / 'efi/vmlinuz-linux',
+                                          {'path': '/efi/vmlinuz-linux', 'sha256': hashlib.sha256(unsigned).hexdigest()}))
+        self.assertFalse(boot_file_matches(self.root / 'efi/initramfs-linux.img',
+                                           {'path': '/efi/initramfs-linux.img', 'sha256': '0' * 64}))
+
 
 if __name__ == '__main__':
     unittest.main()

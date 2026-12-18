@@ -227,6 +227,35 @@ class PortableBootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex((BootstrapError, LifecycleError), 'boot artifact changed'):
             self.worker.enable(OLD)
 
+    def test_legacy_ready_record_accepts_copy_signed_after_publication(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        from nvidia_vbios.lifecycle.security import json_write
+        self.setup_platform(ARCH_PLATFORM, 'systemd-boot')
+        unsigned = pe32plus_kernel(b'ARCH PE KERNEL ' + OLD.encode() + b'xyz')
+        atomic_write(self.root / f'efi/vmlinuz-{OLD}', unsigned)
+        self.worker.install(self.fixture.repository)
+        self.worker.enroll(self.profile)
+        self.ops.config = self.configuration()
+        self.assertEqual(Reconciler(self.root, self.ops).reconcile(OLD)['state'], 'ready')
+
+        # Records as 0.1.9 wrote them (raw hashes only), then the published copy signed in place.
+        state = self.root / STATE.lstrip('/') / 'fleet.json'
+        fleet = json.loads(state.read_bytes())
+        for item in (*fleet['last_ready']['boot_files'],
+                     *(item for record in fleet.get('boot_generations', {}).values() for item in record['files'])):
+            item.pop('pe_sha256', None)
+        json_write(state, fleet)
+        copy_path = next(item['path'] for item in fleet['last_ready']['boot_files'] if item['path'].endswith('/vmlinuz'))
+        target = self.root / copy_path.lstrip('/')
+        atomic_write(target, authenticode_sign(unsigned))
+        self.assertTrue(self.worker.status()['ready'])
+        self.assertTrue(self.worker.enable(OLD)['triggers_enabled'])
+
+        tampered = bytearray(target.read_bytes())
+        tampered[len(unsigned) - 4] ^= 0xFF
+        atomic_write(target, bytes(tampered))
+        self.assertFalse(self.worker.status()['ready'])
+
 
 class AddGpuTests(unittest.TestCase):
     """The README's order for adding a GPU to a loaded setup: pre-install, enroll, reconcile, enable."""
