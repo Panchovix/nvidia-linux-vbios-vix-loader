@@ -10,6 +10,7 @@ import tempfile
 import time
 from ..limits import REGISTRY_STRING_MAX_BYTES
 from . import distribution_patches, vfe_layouts
+from .boot import boot_file_matches
 from .config import load_config, resume_command, select_source
 from .security import (LifecycleError, LockBusy, atomic_write, checked_path, digest, hash_file, json_write, locked,
                        nvidia_activation, token, exchange_directory)
@@ -634,6 +635,25 @@ class Reconciler:
             raise LifecycleError("normal recovery boot selection did not persist")
         return {"state": "normal", "entry": normal["entry"]}
 
+    def _boot_file_records(self, entry=None, fleet=None):
+        fleet = self._json(self.state / "fleet.json") if fleet is None else fleet
+        records = {}
+        if entry:
+            for item in fleet.get("boot_generations", {}).get(entry, {}).get("files", []):
+                records[item["path"]] = item
+        last = fleet.get("last_ready") or {}
+        if not entry or last.get("entry") == entry:
+            for item in last.get("boot_files", []):
+                records.setdefault(item["path"], item)
+        return records
+
+    def _deployment_file_matches(self, path, record, boot_files):
+        expected = record["after_sha256"]
+        if hash_file(path) == expected:
+            return True
+        boot_record = boot_files.get(record["path"])
+        return bool(boot_record and boot_record.get("sha256") == expected and boot_file_matches(path, boot_record))
+
     def ready_status(self, kernel):
         """Read-only installer gate for the current profile and actual artifacts."""
         kernel = token(kernel)
@@ -644,10 +664,11 @@ class Reconciler:
                 or status.get("activation_config_sha256") != plan["activation_config_sha256"]
                 or not status.get("deployment")):
             raise LifecycleError("current profile/kernel has not completed a verified lifecycle reconciliation")
+        boot_files = self._boot_file_records(status.get("entry"))
         for record in status["deployment"]:
             path = self.path(record["path"])
             self.trusted(path)
-            if hash_file(path) != record["after_sha256"]:
+            if not self._deployment_file_matches(path, record, boot_files):
                 raise LifecycleError("ready deployment artifact changed")
         for name in status["module_metadata"]:
             expected = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}")
@@ -1049,10 +1070,12 @@ class Reconciler:
             fleet = self._json(self.state / "fleet.json")
             if fleet.get("kernels", {}).get(kernel, {}).get("entry") != status.get("entry"):
                 return False
+            boot_files = self._boot_file_records(status.get("entry"), fleet)
             for record in status["deployment"]:
                 path = self.path(record["path"])
                 self.trusted(path)
-                if not self._managed_entry_matches(path, record["after_sha256"], kernel):
+                if not (self._deployment_file_matches(path, record, boot_files)
+                        or self._managed_entry_matches(path, record["after_sha256"], kernel)):
                     return False
             for name in status.get("module_metadata", {}):
                 expected = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}")
@@ -1386,6 +1409,7 @@ class Reconciler:
                 # The distribution's DKMS build fixes for this kernel (None without a dkms.conf). A new
                 # selection, for example from a new package revision, rebuilds a READY kernel as DKMS would.
                 planned = distribution_patches.plan(self.root, plan["version"], kernel)
+                existing_boot_files = self._boot_file_records(existing.get("entry"), fleet)
                 if (existing.get("state") == "ready" and existing.get("configuration_sha256") == plan["configuration_sha256"]
                         and existing.get("driver") == plan["version"]
                         and existing.get("generation_sha256") == plan["generation_sha256"]
@@ -1395,7 +1419,7 @@ class Reconciler:
                         and existing.get("deployment") and all(
                             self.path(record["path"]).is_file() and not self.path(record["path"]).is_symlink()
                             and self.trusted(self.path(record["path"]))
-                            and hash_file(self.path(record["path"])) == record["after_sha256"]
+                            and self._deployment_file_matches(self.path(record["path"]), record, existing_boot_files)
                             for record in existing["deployment"])):
                     for name in existing["module_metadata"]:
                         expected = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}")

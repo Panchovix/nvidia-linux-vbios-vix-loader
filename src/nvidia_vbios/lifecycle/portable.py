@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from .boot import BootAdapter, entry_identity, pe_content_digest
+from .boot import BootAdapter, boot_file_matches, entry_identity, pe_file_digest
 from .config import load_config, select_source
 from .engine import (Reconciler, CONFIG, STATE, ACTIVATION_PATH, FORCE_PATH, FORCE_BYTES,
                      ACTIVATION_GENERATION, BOOTABLE_IMAGES, modprobe_configuration, typed_parameters,
@@ -146,12 +146,8 @@ class PortableReconciler(Reconciler):
     def _verify_boot_files(self, record):
         for item in record.get('boot_files', []):
             path = self.path(item['path']); self.trusted(path)
-            if hash_file(path) == item['sha256']:
-                continue
-            pe_sha256 = item.get('pe_sha256')
-            if pe_sha256 and pe_content_digest(path.read_bytes()) == pe_sha256:
-                continue
-            raise LifecycleError('last ready boot artifact changed')
+            if not boot_file_matches(path, item):
+                raise LifecycleError('last ready boot artifact changed')
 
     def _normal(self, config, record=None):
         record = record or config.raw.get('normal_boot')
@@ -545,7 +541,7 @@ class PortableReconciler(Reconciler):
         boot_files = []
         for p in paths:
             entry = {'path': '/' + str(p.relative_to(self.root)), 'sha256': hash_file(p)}
-            pe_sha256 = pe_content_digest(p.read_bytes())
+            pe_sha256 = pe_file_digest(p)
             if pe_sha256 is not None:
                 entry['pe_sha256'] = pe_sha256
             boot_files.append(entry)

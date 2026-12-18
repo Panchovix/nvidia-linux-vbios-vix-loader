@@ -13,7 +13,7 @@ import re
 import shlex
 import struct
 
-from .security import LifecycleError, checked_path, token
+from .security import LifecycleError, checked_path, digest, hash_file, token
 
 _BACKENDS = {"grub", "systemd-boot", "uki"}
 _BUILDERS = {"dracut", "initramfs-tools", "mkinitcpio"}
@@ -48,15 +48,28 @@ def pe_content_digest(data: bytes) -> str | None:
     cert_entry_offset = dd_offset + 4 * 8
     if cert_entry_offset + 8 > opt_offset + opt_size:
         return None
+    if struct.unpack_from("<I", data, dd_offset - 4)[0] <= 4:
+        return None
     cert_offset, cert_size = struct.unpack_from("<II", data, cert_entry_offset)
-    if cert_size and (cert_offset < opt_offset + opt_size or cert_offset + cert_size > len(data)):
+    if cert_size and (cert_offset < opt_offset + opt_size or cert_offset + cert_size != len(data)):
         return None
     end = cert_offset if cert_size else len(data)
     h = hashlib.sha256()
     h.update(data[:checksum_offset])
     h.update(data[checksum_offset + 4:cert_entry_offset])
-    h.update(data[cert_entry_offset + 8:end].rstrip(b"\x00"))
+    h.update(data[cert_entry_offset + 8:end])
+    pad = (-end) % 8
+    if pad:
+        h.update(b"\x00" * pad)
     return h.hexdigest()
+
+
+def pe_file_digest(path: Path) -> str | None:
+    """PE content digest of a file, returning None without reading non-PE files in full."""
+    with path.open("rb") as handle:
+        if handle.read(2) != b"MZ":
+            return None
+    return pe_content_digest(path.read_bytes())
 
 
 def pe_images_match(first: bytes, second: bytes) -> bool:
@@ -65,6 +78,20 @@ def pe_images_match(first: bytes, second: bytes) -> bool:
         return True
     first_digest = pe_content_digest(first)
     return first_digest is not None and first_digest == pe_content_digest(second)
+
+
+def boot_file_matches(target: Path | bytes, record: dict) -> bool:
+    """Match a boot artifact against its recorded sha256 or optional pe_sha256."""
+    expected = record["sha256"]
+    pe_sha256 = record.get("pe_sha256")
+    if isinstance(target, (bytes, bytearray, memoryview)):
+        raw = bytes(target)
+        if digest(raw) == expected:
+            return True
+        return bool(pe_sha256) and pe_content_digest(raw) == pe_sha256
+    if hash_file(target) == expected:
+        return True
+    return bool(pe_sha256) and pe_file_digest(target) == pe_sha256
 
 
 def entry_identity(value: str, backend: str = "grub") -> str:

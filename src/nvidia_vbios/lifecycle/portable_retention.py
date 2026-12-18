@@ -10,7 +10,7 @@ import base64
 from pathlib import Path, PurePosixPath
 import re
 
-from .boot import UKI_GENERATIONS, BootAdapter, entry_identity
+from .boot import UKI_GENERATIONS, BootAdapter, boot_file_matches, entry_identity
 from .retention import running_matches, _sync_parent
 from .security import LifecycleError, atomic_write, digest, hash_file, json_write, token
 
@@ -45,12 +45,14 @@ def _records(worker, fleet):
                 raise LifecycleError('portable retention requires copied kernel/initramfs and descriptor')
             owned = {}
             for item in files:
-                if not isinstance(item, dict) or set(item) != {'path', 'sha256'}:
+                if not isinstance(item, dict) or not {'path', 'sha256'}.issubset(item) or not set(item).issubset({'path', 'sha256', 'pe_sha256'}):
                     raise LifecycleError('invalid portable retention fingerprint')
                 name, sha = item['path'], item['sha256']
-                if not isinstance(name, str) or not isinstance(sha, str) or not _HASH.fullmatch(sha) or name in owned:
+                if (not isinstance(name, str) or not isinstance(sha, str) or not _HASH.fullmatch(sha)
+                        or ('pe_sha256' in item and (not isinstance(item['pe_sha256'], str) or not _HASH.fullmatch(item['pe_sha256'])))
+                        or name in owned):
                     raise LifecycleError('invalid or duplicate portable retention file')
-                owned[name] = sha
+                owned[name] = item
             if set(roles) != set(owned):
                 raise LifecycleError('portable retention roles differ from owned files')
             roots = {'/boot'} if adapter.backend == 'grub' else {
@@ -103,11 +105,11 @@ def _save(worker, fleet):
 
 
 def _check_owned(worker, record):
-    for name, sha in record['_validated']['owned'].items():
+    for name, item in record['_validated']['owned'].items():
         path = worker.path(name)
         worker.trusted(path, missing=True)
         if path.exists():
-            if not path.is_file() or hash_file(path) != sha:
+            if not path.is_file() or not boot_file_matches(path, item):
                 raise LifecycleError('managed portable boot artifact changed externally')
         elif record['state'] != 'retiring':
             raise LifecycleError('managed portable boot artifact missing outside retirement')
@@ -294,7 +296,7 @@ def prune(worker, status, keep=3):
                     raise LifecycleError('boot selection changed during retention')
                 path = worker.path(name)
                 worker.trusted(path, missing=True)
-                if path.exists() and hash_file(path) != record['_validated']['owned'][name]:
+                if path.exists() and not boot_file_matches(path, record['_validated']['owned'][name]):
                     raise LifecycleError('managed portable boot bytes changed before unlink')
                 path.unlink(missing_ok=True)
                 if path.parent.exists():

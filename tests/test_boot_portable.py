@@ -33,6 +33,36 @@ def pe_image(sections):
     return bytes(data)
 
 
+def pe32plus_kernel(payload: bytes) -> bytes:
+    """Build a minimal PE32+ EFI-stub-like image with 16 data directories."""
+    opt_size = 240
+    data = bytearray(0x80 + 24 + opt_size + 40)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 0x3C, 0x80)
+    data[0x80:0x84] = b'PE\0\0'
+    struct.pack_into('<H', data, 0x86, 1)
+    struct.pack_into('<H', data, 0x94, opt_size)
+    struct.pack_into('<H', data, 0x98, 0x20B)
+    struct.pack_into('<I', data, 0x98 + 108, 16)
+    data.extend(payload)
+    return bytes(data)
+
+
+def authenticode_sign(unsigned: bytes, cert: bytes = b'\x30\x82\x00\x10' + b'\xAB' * 16) -> bytes:
+    """Simulate in-place PE32+ Authenticode signing (e.g. sbctl / sbsign)."""
+    pe_off = struct.unpack_from('<I', unsigned, 0x3C)[0]
+    opt_off = pe_off + 24
+    dd_off = opt_off + 112
+    signed = bytearray(unsigned)
+    if len(signed) % 8:
+        signed.extend(b'\x00' * (8 - len(signed) % 8))
+    cert_off = len(signed)
+    signed.extend(cert)
+    struct.pack_into('<I', signed, opt_off + 64, 0x12345678)
+    struct.pack_into('<II', signed, dd_off + 4 * 8, cert_off, len(cert))
+    return bytes(signed)
+
+
 class PortableBootTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -514,45 +544,38 @@ class PortableBootTests(unittest.TestCase):
             self.adapter().discover(KERNEL)
 
     def test_rolling_kernel_accepts_pe_authenticode_signed_copy(self):
-        from nvidia_vbios.lifecycle.boot import pe_content_digest, pe_images_match
-        opt_size = 240  # Standard PE32+ optional header with 16 data directories
-        unsigned = bytearray(0x80 + 24 + opt_size + 40)
-        unsigned[:2] = b'MZ'
-        struct.pack_into('<I', unsigned, 0x3C, 0x80)
-        unsigned[0x80:0x84] = b'PE\0\0'
-        struct.pack_into('<H', unsigned, 0x86, 1)
-        struct.pack_into('<H', unsigned, 0x94, opt_size)
-        struct.pack_into('<H', unsigned, 0x98, 0x20B)
-        struct.pack_into('<I', unsigned, 0x98 + 108, 16)
-        unsigned.extend(b'kernel-payload-7.3.9' * 8)
+        from nvidia_vbios.lifecycle.boot import boot_file_matches, pe_content_digest, pe_images_match
+        # Use a payload whose length is not a multiple of 8 so signing adds 8-byte alignment padding.
+        unsigned = pe32plus_kernel(b'kernel-payload-7.3.9' * 8 + b'abc')
+        self.assertNotEqual(len(unsigned) % 8, 0)
+        signed = authenticode_sign(unsigned)
 
-        # Simulate in-place PE Authenticode signing (e.g. sbctl / sbsign):
-        # update PE checksum, set IMAGE_DIRECTORY_ENTRY_SECURITY, append cert table.
-        pe_off = 0x80
-        opt_off = pe_off + 24
-        dd_off = opt_off + 112
-        signed = bytearray(unsigned)
-        if len(signed) % 8:
-            signed.extend(b'\x00' * (8 - len(signed) % 8))
-        cert_off = len(signed)
-        cert_blob = b'\x30\x82\x00\x10' + b'\xAB' * 16
-        signed.extend(cert_blob)
-        struct.pack_into('<I', signed, opt_off + 64, 0x12345678)
-        struct.pack_into('<II', signed, dd_off + 4 * 8, cert_off, len(cert_blob))
+        self.assertTrue(pe_images_match(unsigned, signed))
+        self.assertEqual(pe_content_digest(unsigned), pe_content_digest(signed))
 
-        self.assertTrue(pe_images_match(bytes(unsigned), bytes(signed)))
-        self.assertEqual(pe_content_digest(bytes(unsigned)), pe_content_digest(bytes(signed)))
+        # Only 8-byte alignment padding is ignored; extra trailing zeroes change the digest.
+        self.assertFalse(pe_images_match(unsigned, unsigned + b'\x00' * 8))
+        # Trailing bytes past the certificate table invalidate the PE digest.
+        self.assertIsNone(pe_content_digest(signed + b'\x00' * 8))
+        self.assertFalse(pe_images_match(unsigned, signed + b'\x00' * 8))
 
         tampered = bytearray(signed)
-        tampered[cert_off - 4] ^= 0xFF
-        self.assertFalse(pe_images_match(bytes(unsigned), bytes(tampered)))
+        tampered[len(unsigned) - 4] ^= 0xFF
+        self.assertFalse(pe_images_match(unsigned, bytes(tampered)))
+
+        record = {'path': '/efi/vmlinuz-linux', 'sha256': hashlib.sha256(unsigned).hexdigest(),
+                  'pe_sha256': pe_content_digest(unsigned)}
+        self.assertTrue(boot_file_matches(unsigned, record))
+        self.assertTrue(boot_file_matches(signed, record))
+        self.assertFalse(boot_file_matches(bytes(tampered), record))
 
         self.write(f'/usr/lib/modules/{KERNEL}/pkgbase', b'linux\n')
-        self.write(f'/usr/lib/modules/{KERNEL}/vmlinuz', bytes(unsigned))
-        self.write('/efi/vmlinuz-linux', bytes(signed))
+        self.write(f'/usr/lib/modules/{KERNEL}/vmlinuz', unsigned)
+        self.write('/efi/vmlinuz-linux', signed)
         self.write('/efi/initramfs-linux.img', b'initrd')
         self.write('/efi/loader/entries/linux.conf',
                    b'title Arch Linux\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=UUID=reviewed rw\n')
+        self.assertTrue(boot_file_matches(self.root / 'efi/vmlinuz-linux', record))
         entry = self.adapter('systemd-boot', esp='/efi', kernel_package='linux').discover(KERNEL)
         self.assertEqual(entry.kernel_path, '/efi/vmlinuz-linux')
 

@@ -366,6 +366,50 @@ class PortableRetentionTests(unittest.TestCase):
                 self.prune(keep)
         self.assertEqual(self.fleet(), fleet)
 
+    def test_pe_signed_kernel_retention_accepts_resigned_and_rejects_tampered(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        from nvidia_vbios.lifecycle.boot import pe_content_digest
+        fleet = self.setup('systemd-boot', count=4)
+        originals = {}
+        for index, (entry, record) in enumerate(fleet['boot_generations'].items()):
+            unsigned = pe32plus_kernel(f'PE KERNEL {index}'.encode() * 4 + b'xyz')
+            originals[entry] = unsigned
+            for item in record['files']:
+                if item['path'].endswith('/vmlinuz'):
+                    atomic_write(self.worker.path(item['path']), unsigned)
+                    item['sha256'] = digest(unsigned)
+                    item['pe_sha256'] = pe_content_digest(unsigned)
+        json_write(self.worker.state / 'fleet.json', fleet)
+
+        # Re-sign the oldest generation's vmlinuz in place; retention must accept and remove it.
+        entries = list(fleet['boot_generations'])
+        oldest, second = entries[0], entries[1]
+        oldest_vmlinuz = next(item['path'] for item in fleet['boot_generations'][oldest]['files'] if item['path'].endswith('/vmlinuz'))
+        atomic_write(self.worker.path(oldest_vmlinuz), authenticode_sign(originals[oldest]))
+        result = self.prune(keep=3)
+        self.assertEqual((result['state'], result['removed'], result['warnings']), ('complete', [oldest], []))
+        self.assertFalse(self.worker.path(oldest_vmlinuz).exists())
+
+        # Tampering with the next generation's vmlinuz body must block deletion.
+        second_vmlinuz = next(item['path'] for item in fleet['boot_generations'][second]['files'] if item['path'].endswith('/vmlinuz'))
+        tampered = bytearray(authenticode_sign(originals[second]))
+        tampered[len(originals[second]) - 4] ^= 0xFF
+        atomic_write(self.worker.path(second_vmlinuz), bytes(tampered))
+        blocked = self.prune(keep=2)
+        self.assertEqual((blocked['state'], blocked['removed']), ('deferred', []))
+        self.assertTrue(any('changed externally' in warning for warning in blocked['warnings']), blocked)
+        self.assertTrue(self.worker.path(second_vmlinuz).exists())
+
+        # Malformed pe_sha256 in a retention record must fail closed.
+        for bad in (None, 'not-a-hash', 123):
+            broken = self.fleet()
+            for item in broken['boot_generations'][second]['files']:
+                if item['path'].endswith('/vmlinuz'):
+                    item['pe_sha256'] = bad
+            json_write(self.worker.state / 'fleet.json', broken)
+            with self.assertRaisesRegex(LifecycleError, 'invalid or duplicate portable retention file'):
+                self.prune(keep=2)
+
 
 if __name__ == '__main__':
     unittest.main()
