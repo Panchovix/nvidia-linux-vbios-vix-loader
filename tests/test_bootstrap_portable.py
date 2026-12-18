@@ -193,6 +193,40 @@ class PortableBootstrapTests(unittest.TestCase):
         self.assertFalse(self.ops.enabled)
         self.assertFalse((self.root / ACTION_TARGETS['pacman'].lstrip('/')).exists())
 
+    def test_resigned_pe_kernel_preserves_ready_status_enable_and_reenable(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        self.setup_platform(ARCH_PLATFORM, 'systemd-boot')
+        unsigned = pe32plus_kernel(b'ARCH PE KERNEL ' + OLD.encode() + b'xyz')
+        atomic_write(self.root / f'efi/vmlinuz-{OLD}', unsigned)
+        self.worker.install(self.fixture.repository)
+        self.worker.enroll(self.profile)
+        self.ops.config = self.configuration()
+        ready = Reconciler(self.root, self.ops).reconcile(OLD)
+        self.assertEqual(ready['state'], 'ready')
+
+        # Re-sign the published vmlinuz in place (e.g. sbctl pacman hook after reconcile).
+        fleet = json.loads((self.root / STATE.lstrip('/') / 'fleet.json').read_bytes())
+        vmlinuz_rec = next(item for item in fleet['last_ready']['boot_files'] if item['path'].endswith('/vmlinuz'))
+        self.assertIn('pe_sha256', vmlinuz_rec)
+        vmlinuz_path = self.root / vmlinuz_rec['path'].lstrip('/')
+        atomic_write(vmlinuz_path, authenticode_sign(unsigned))
+
+        # status, enable (_ready), disable, and explicit reenable (_select_ready_default_locked) all accept it.
+        self.assertTrue(self.worker.status()['ready'])
+        self.assertTrue(self.worker.enable(OLD)['triggers_enabled'])
+        self.worker.disable()
+        self.assertEqual(self.ops.environment['saved_entry'], self.profile['fallback_entry'])
+        reenabled = self.worker.enable(OLD)
+        self.assertEqual((reenabled['triggers_enabled'], self.ops.environment['saved_entry']), (True, ready['entry']))
+
+        # Tampering with the PE body still fails closed across status and enable.
+        tampered = bytearray(vmlinuz_path.read_bytes())
+        tampered[len(unsigned) - 4] ^= 0xFF
+        atomic_write(vmlinuz_path, bytes(tampered))
+        self.assertFalse(self.worker.status()['ready'])
+        with self.assertRaisesRegex((BootstrapError, LifecycleError), 'boot artifact changed'):
+            self.worker.enable(OLD)
+
 
 class AddGpuTests(unittest.TestCase):
     """The README's order for adding a GPU to a loaded setup: pre-install, enroll, reconcile, enable."""

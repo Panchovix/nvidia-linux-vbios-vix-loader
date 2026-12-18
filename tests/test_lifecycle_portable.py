@@ -887,6 +887,64 @@ menuentry 'CachyOS Linux' --class cachyos --id 'cachyos-grub' {{
         self.assertIn(second_id, include)
         self.assertIn(self.fleet()['boot_generations'][third['entry']]['managed_id'], include)
 
+    def test_resigned_pe_kernel_passes_verify_and_retention(self):
+        from test_boot_portable import authenticode_sign, pe32plus_kernel
+        self.setup_profile('systemd-boot', rolling=True)
+        for kernel in (self.old, self.new):
+            unsigned = pe32plus_kernel(('REVIEWED PE KERNEL ' + kernel).encode() + b'xyz')
+            self.write(f'/usr/lib/modules/{kernel}/pkgbase', b'linux-cachyos\n')
+            self.write(f'/usr/lib/modules/{kernel}/vmlinuz', unsigned)
+            if kernel == self.old:
+                self.write('/efi/vmlinuz-linux-cachyos', authenticode_sign(unsigned))
+        # Real rolling systemd-boot entries omit `version`, relying on pkgbase + vmlinuz matching.
+        self.write('/efi/loader/entries/cachyos.conf',
+                   f'title CachyOS\nlinux /vmlinuz-linux-cachyos\ninitrd /intel-ucode.img\ninitrd /initramfs-linux-cachyos.img\noptions {OPTIONS}\n'.encode())
+        adapter = BootAdapter(self.root, self.config)
+        normal = adapter.fallback_record(adapter.discover(self.old, self.config['fallback_entry']))
+        self.config.update(normal_boot=normal, fallback_entry=normal['entry'],
+                           fallback_sha256=normal['sha256'], fallback_files=normal['boot_files'])
+        self.write_config()
+        self.ops = PortableFakeOperations(self.root, self.config, ARCH_PLATFORM)
+        self.worker = PortableReconciler(self.root, self.ops)
+
+        first = self.worker.reconcile(self.old)
+        self.assertEqual(first['state'], 'ready')
+        self.assertNotIn('cleanup_warnings', first)
+        boot_files = self.fleet()['last_ready']['boot_files']
+        vmlinuz_rec = next(item for item in boot_files if item['path'].endswith('/vmlinuz'))
+        self.assertIn('pe_sha256', vmlinuz_rec)
+        for item in boot_files:
+            if not item['path'].endswith('/vmlinuz'):
+                self.assertNotIn('pe_sha256', item)
+
+        # Re-sign the published vmlinuz in place with a different signature blob.
+        vmlinuz_path = self.root / vmlinuz_rec['path'].lstrip('/')
+        original_unsigned = (self.root / f'usr/lib/modules/{self.old}/vmlinuz').read_bytes()
+        resigned = authenticode_sign(original_unsigned, cert=b'\x30\x82\x00\x18' + b'\xCD' * 24)
+        self.assertNotEqual(digest(resigned), vmlinuz_rec['sha256'])
+        atomic_write(vmlinuz_path, resigned)
+
+        # Reconciling the same kernel reuses the ready deployment without rebuilding.
+        builds_before = self.ops.builds
+        reused = self.worker.reconcile(self.old)
+        self.assertEqual((reused['state'], self.ops.builds), ('ready', builds_before))
+
+        # Verify succeeds and subsequent reconcile on a newly signed rolling kernel succeeds too.
+        new_unsigned = (self.root / f'usr/lib/modules/{self.new}/vmlinuz').read_bytes()
+        self.write('/efi/vmlinuz-linux-cachyos', authenticode_sign(new_unsigned))
+        second = self.worker.reconcile(self.new)
+        self.assertEqual(second['state'], 'ready')
+        self.assertNotIn('cleanup_warnings', second)
+
+        # Tampering with the latest published vmlinuz body still fails closed.
+        second_vmlinuz = next(item for item in self.fleet()['last_ready']['boot_files'] if item['path'].endswith('/vmlinuz'))
+        target = self.root / second_vmlinuz['path'].lstrip('/')
+        tampered = bytearray(target.read_bytes())
+        tampered[len(new_unsigned) - 4] ^= 0xFF
+        atomic_write(target, bytes(tampered))
+        with self.assertRaisesRegex(LifecycleError, 'last ready boot artifact changed'):
+            self.worker.reconcile(self.new)
+
 
 if __name__ == '__main__':
     unittest.main()

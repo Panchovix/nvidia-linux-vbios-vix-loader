@@ -26,6 +26,7 @@ from .lifecycle.security import (LifecycleError, atomic_write, checked_path, dig
                                  source_tree_hash, token)
 from .lifecycle.config import ARCHIVE_VERIFIED, load_config
 from .lifecycle import hook_templates, vfe_layouts
+from .lifecycle.boot import boot_file_matches
 from .lifecycle.engine import CONFIG, STATE, Reconciler, parse_bls
 
 BASE = '/var/lib/nvidia-vbios/bootstrap'
@@ -737,13 +738,21 @@ class Bootstrap:
             fleet.get('last_ready', {}).get('kernel') != kernel or
             not status.get('activation_config_sha256') or not status.get('force_driver_sha256')):
             raise BootstrapError('current-kernel lifecycle readiness/configuration commit is missing or stale')
+        boot_files = {}
         for record in fleet['last_ready']['boot_files']:
-            if digest(self._trusted_bytes(record['path'])) != record['sha256']:
+            if not boot_file_matches(self._trusted_bytes(record['path']), record):
                 raise BootstrapError('ready boot artifact changed before trigger activation')
+            boot_files[record['path']] = record
         for record in status.get('deployment', []):
             name = record.get('path') or record.get('target')
             expected = record.get('after_sha256')
-            if not name or not expected or digest(self._trusted_bytes(name)) != expected:
+            if not name or not expected:
+                raise BootstrapError('ready deployment changed before trigger activation')
+            data = self._trusted_bytes(name)
+            boot_record = boot_files.get(name)
+            if digest(data) != expected and not (
+                boot_record and boot_record.get('sha256') == expected and boot_file_matches(data, boot_record)
+            ):
                 raise BootstrapError('ready deployment changed before trigger activation')
         if not status.get('deployment'):
             raise BootstrapError('ready status has no validated deployment records')
@@ -806,7 +815,7 @@ class Bootstrap:
             operations = worker.ops
             worker._validate_normal(load_config(self.path(CONFIG), self.root, require_enabled=False), plan['normal_boot'])
         for record in (*plan['boot_files'], *plan['normal_files']):
-            if digest(self._trusted_bytes(record['path'])) != record['sha256']:
+            if not boot_file_matches(self._trusted_bytes(record['path']), record):
                 raise BootstrapError('boot artifact changed during explicit reenable')
         if operations.grub_environment() != plan['environment']:
             raise BootstrapError('GRUB selection changed during explicit reenable')
