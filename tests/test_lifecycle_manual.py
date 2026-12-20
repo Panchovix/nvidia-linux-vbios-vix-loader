@@ -104,7 +104,10 @@ class ManualProviderTests(unittest.TestCase):
         action = templates["/etc/dnf/libdnf5-plugins/actions.d/nvidia-vbios.actions"]["data"].decode()
         fields = next(line for line in action.splitlines() if not line.startswith("#")).split(":", 4)
         self.assertEqual(fields[3].split(), ["enabled=host-only", "raise_error=1"])
-        self.assertEqual(fields[4], "/usr/libexec/nvidia-vbios lifecycle post-transaction")
+        self.assertEqual(fields[4], "/usr/libexec/nvidia-vbios lifecycle post-transaction --defer")
+        dnf4_action = templates["/etc/dnf/plugins/post-transaction-actions.d/nvidia-vbios.action"]["data"].decode()
+        dnf4_line = next(line for line in dnf4_action.splitlines() if not line.startswith("#"))
+        self.assertEqual(dnf4_line, "*:any:/usr/libexec/nvidia-vbios lifecycle post-transaction --defer")
 
     def test_path_watches_only_queue_and_profile_not_its_own_rpm_activity(self):
         from nvidia_vbios.lifecycle import hook_templates
@@ -371,14 +374,17 @@ class ModuleSignatureEnforcementTests(unittest.TestCase):
         self.operations.filesystem_root = self.root
         self.operations.log = None
         self.commands = []
-        self.test_key = 1
+        self.test_key = 0
+        self.test_key_stdout = b"module.der is not enrolled\n"
+        self.test_key_stderr = b""
         self.operations._run = MagicMock(side_effect=self.command)
         self.operations._text = lambda command: "SecureBoot enabled\n"
 
     def command(self, command, **kwargs):
         self.commands.append([str(value) for value in command])
-        code = self.test_key if command[:2] == ["mokutil", "--test-key"] else 0
-        return subprocess.CompletedProcess(command, code, stdout=b"", stderr=b"")
+        if command[:2] == ["mokutil", "--test-key"]:
+            return subprocess.CompletedProcess(command, self.test_key, stdout=self.test_key_stdout, stderr=self.test_key_stderr)
+        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
 
     def enforcement(self, options=""):
         from nvidia_vbios.lifecycle.system import module_signature_enforcement
@@ -445,10 +451,104 @@ class ModuleSignatureEnforcementTests(unittest.TestCase):
             with self.assertRaisesRegex(LifecycleError, "not enrolled .*CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT"):
                 self.operations.sign(modules, self.KERNEL, signing)
             self.assertEqual(self.commands[0][:2], ["mokutil", "--test-key"])
-            self.test_key = 0
-            self.commands.clear()
-            self.assertTrue(self.operations.sign(modules, self.KERNEL, signing))
-            self.assertEqual([command[1] for command in self.commands], ["--test-key", "sha256"])
+            cert = str(self.root / "keys/module.der")
+            keyring_warn = b"Failed to access kernel trusted keyring: Required key not available\n"
+            # Ambiguous, error, fatal stderr (alone or mixed with keyring warning), multi-line, or unexpected exit codes must fail closed.
+            for code, out, err, expected_detail in (
+                (1, b"Failed to read MokListRT\n", b"", "Failed to read MokListRT"),
+                (1, f"{cert} is not enrolled\n".encode(), b"", "is not enrolled"),
+                (0, f"{cert} is not enrolled\n".encode(), b"", "is not enrolled"),
+                (0, f"{cert} is not enrolled\n".encode(), keyring_warn, "is not enrolled"),
+                (1, f"{cert} is not enrolled\n".encode(), keyring_warn, "is not enrolled"),
+                (2, f"{cert} is already enrolled\n".encode(), b"", "is already enrolled"),
+                (0, f"{cert} is already enrolled\n".encode(), b"EFI warning\n", "EFI warning"),
+                (1, f"{cert} is already enrolled\n".encode(), keyring_warn + b"Failed to read MokListRT\n", "Failed to read MokListRT"),
+                (1, f"{cert} is already enrolled\nextra line\n".encode(), b"", "is already enrolled"),
+                (1, b"other.der is already enrolled\n", b"", "other.der"),
+            ):
+                with self.subTest(code=code, out=out, err=err):
+                    self.test_key = code
+                    self.test_key_stdout = out
+                    self.test_key_stderr = err
+                    self.commands.clear()
+                    with self.assertRaisesRegex(LifecycleError, f"not enrolled .*CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT.*{expected_detail}"):
+                        self.operations.sign(modules, self.KERNEL, signing)
+            # A misleading certificate path containing "is already enrolled" must still fail when not enrolled,
+            # even when mokutil emits the non-fatal kernel keyring warning on stderr.
+            tricky_cert = self.root / "keys/is already enrolled.der"
+            atomic_write(tricky_cert, b"CERT", 0o644)
+            tricky_signing = {"signing": {"key": str(self.root / "keys/module.key"), "certificate": str(tricky_cert)}}
+            for err in (b"", keyring_warn):
+                with self.subTest(tricky_err=err):
+                    self.test_key = 0
+                    self.test_key_stdout = f"{tricky_cert} is not enrolled\n".encode()
+                    self.test_key_stderr = err
+                    with self.assertRaisesRegex(LifecycleError, "not enrolled .*CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT"):
+                        self.operations.sign(modules, self.KERNEL, tricky_signing)
+            # Both mokutil <= 0.7.2 (exit 1) and mokutil >= 0.7.3 (exit 0) succeed with exact "<cert> is already enrolled",
+            # both with empty stderr and with the verified non-fatal kernel trusted keyring warning.
+            for code in (1, 0):
+                for err in (b"", keyring_warn):
+                    with self.subTest(enrolled_code=code, err=err):
+                        self.test_key = code
+                        self.test_key_stdout = f"{cert} is already enrolled\n".encode()
+                        self.test_key_stderr = err
+                        self.commands.clear()
+                        self.assertTrue(self.operations.sign(modules, self.KERNEL, signing))
+                        self.assertEqual([command[1] for command in self.commands], ["--test-key", "sha256"])
+
+    def test_depmod_uses_world_readable_umask(self):
+        self.operations.depmod(self.KERNEL)
+        self.operations._run.assert_called_once_with(["depmod", "-a", self.KERNEL], umask=0o022)
+
+    def test_run_forwards_umask_to_popen_without_weakening_parent(self):
+        import os
+        from nvidia_vbios.lifecycle import system
+        ops = SystemOperations.__new__(SystemOperations)
+        ops.filesystem_root = self.root
+        ops.log = None
+        ops.command_path = lambda name: name
+        probe = self.root / "depmod-index"
+        previous = os.umask(0o077)
+        try:
+            with patch.object(system, "checked_path", lambda path, *args, **kwargs: Path(path)):
+                ops._run([sys.executable, "-c", f"open({str(probe)!r}, 'wb').write(b'ok')"], umask=0o022)
+            self.assertEqual(probe.stat().st_mode & 0o777, 0o644)
+            sibling = self.root / "private-state"
+            sibling.write_bytes(b"secret")
+            self.assertEqual(sibling.stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(previous)
+
+    def test_install_modules_sets_updates_parent_0755_under_umask_0077(self):
+        import os
+        import test_lifecycle as fixtures
+        previous = os.umask(0o077)
+        try:
+            case = fixtures.LifecycleTests(methodName="runTest")
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            updates_dir = case.root / f"usr/lib/modules/{fixtures.NEW}/updates"
+            self.assertFalse(updates_dir.exists())
+            case.worker.reconcile(fixtures.NEW)
+            self.assertEqual(updates_dir.stat().st_mode & 0o777, 0o755)
+            subdirs = [p for p in updates_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(subdirs), 1)
+            target_dir = subdirs[0]
+            self.assertEqual(target_dir.stat().st_mode & 0o777, 0o755)
+            for mod in target_dir.iterdir():
+                self.assertEqual(mod.stat().st_mode & 0o777, 0o644)
+            # Pre-existing updates/ directory permissions are preserved when mkdir hits FileExistsError.
+            case2 = fixtures.LifecycleTests(methodName="runTest")
+            case2.setUp()
+            self.addCleanup(case2.doCleanups)
+            existing_updates = case2.root / f"usr/lib/modules/{fixtures.NEW}/updates"
+            existing_updates.mkdir(parents=True)
+            existing_updates.chmod(0o750)
+            case2.worker.reconcile(fixtures.NEW)
+            self.assertEqual(existing_updates.stat().st_mode & 0o777, 0o750)
+        finally:
+            os.umask(previous)
 
 
 class KernelToolchainAndPrerequisitesTests(unittest.TestCase):

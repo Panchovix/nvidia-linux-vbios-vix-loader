@@ -29,13 +29,13 @@
       "source": "dnf5/nvidia-vbios.actions",
       "destination": "/etc/dnf/libdnf5-plugins/actions.d/nvidia-vbios.actions",
       "mode": 420,
-      "text": "# Install in /etc/dnf/libdnf5-plugins/actions.d/; requires libdnf5-plugin-actions.\n# Host-only, once per transaction; propagate failures instead of logging success.\n# Options use spaces as required by libdnf5-actions >= 1.4.0.\npost_transaction:::enabled=host-only raise_error=1:/usr/libexec/nvidia-vbios lifecycle post-transaction\n"
+      "text": "# Install in /etc/dnf/libdnf5-plugins/actions.d/; requires libdnf5-plugin-actions.\n# Queue once per host transaction without waiting on Akmods or the reconcile worker.\n# Options use spaces as required by libdnf5-actions >= 1.4.0.\npost_transaction:::enabled=host-only raise_error=1:/usr/libexec/nvidia-vbios lifecycle post-transaction --defer\n"
     },
     {
       "source": "dnf4/nvidia-vbios.action",
       "destination": "/etc/dnf/plugins/post-transaction-actions.d/nvidia-vbios.action",
       "mode": 420,
-      "text": "# Install in /etc/dnf/plugins/post-transaction-actions.d/; requires DNF4 actions plugin.\n# DNF4 deduplicates identical commands across matching packages.\n*:any:/usr/libexec/nvidia-vbios lifecycle post-transaction\n"
+      "text": "# Install in /etc/dnf/plugins/post-transaction-actions.d/; requires DNF4 actions plugin.\n# Queue without waiting on Akmods; DNF4 deduplicates identical commands across matching packages.\n*:any:/usr/libexec/nvidia-vbios lifecycle post-transaction --defer\n"
     }
   ]
 }

@@ -851,7 +851,14 @@ class Reconciler:
     def _install_modules(self, journal, targets):
         directory = next(iter(targets)).parent
         self.trusted(directory, missing=True)
-        directory.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        directory.parent.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        try:
+            directory.parent.mkdir(mode=0o755, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            # Keep the newly created updates/ directory traversable for unprivileged modinfo under UMask=0077.
+            directory.parent.chmod(0o755)
         existed = directory.exists()
         previous_members = sorted(path.name for path in directory.iterdir()) if existed else []
         if set(previous_members) - {path.name for path in targets}:

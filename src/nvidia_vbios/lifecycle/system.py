@@ -125,7 +125,7 @@ class SystemOperations:
         checked_path(path, missing=True)
         self.log = path
 
-    def _run(self, command, *, cwd=None, log=None, timeout=120, allow_failure=False, extra_env=None):
+    def _run(self, command, *, cwd=None, log=None, timeout=120, allow_failure=False, extra_env=None, umask=-1):
         executable = self.command_path(str(command[0]))
         if not executable.startswith("/"):
             raise LifecycleError("production command must use a fixed absolute executable")
@@ -150,7 +150,7 @@ class SystemOperations:
             process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                        stdout=stream if log else subprocess.PIPE,
                                        stderr=subprocess.STDOUT if log else subprocess.PIPE,
-                                       start_new_session=True)
+                                       start_new_session=True, umask=umask)
             if stream:
                 stream.write(f"COMMAND_PID {process.pid}\n".encode())
                 stream.flush()
@@ -524,8 +524,31 @@ class SystemOperations:
             raise LifecycleError("Secure Boot private key must be root-only mode 0600")
         tool = Path(f"/usr/lib/modules/{kernel}/build/scripts/sign-file").resolve()
         checked_path(tool)
-        if enforced and self._run(["mokutil", "--test-key", certificate], allow_failure=True).returncode:
-            raise LifecycleError(f"Secure Boot signing certificate is not enrolled ({enforced})")
+        if enforced:
+            test = self._run(["mokutil", "--test-key", certificate], allow_failure=True)
+            stdout_lines = [line.strip() for line in (test.stdout or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+            stderr_lines = [line.strip() for line in (test.stderr or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+            # mokutil 0.7.x may emit a non-fatal kernel keyring warning on stderr
+            # (e.g. under systemd's default KeyringMode=private) before checking
+            # MokListRT and printing "<certificate> is already enrolled" on stdout.
+            fatal_stderr = [
+                line for line in stderr_lines
+                if not line.lower().startswith("failed to access kernel trusted keyring:")
+            ]
+            cert_str = str(certificate)
+            # mokutil <= 0.7.2 returns 1 for already-enrolled keys; >= 0.7.3 returns 0.
+            # Require no fatal stderr and an exact single stdout line "<certificate> is already enrolled".
+            enrolled = (
+                test.returncode in (0, 1)
+                and not fatal_stderr
+                and len(stdout_lines) == 1
+                and stdout_lines[0].startswith(f"{cert_str} ")
+                and stdout_lines[0][len(cert_str) + 1:].lower() == "is already enrolled"
+            )
+            if not enrolled:
+                detail_lines = fatal_stderr or stdout_lines or stderr_lines
+                detail = f": {detail_lines[0]}" if detail_lines else ""
+                raise LifecycleError(f"Secure Boot signing certificate is not enrolled ({enforced}){detail}")
         return tool, key, certificate
 
     def _toolchain_binary(self, name, boundary, missing_message):
@@ -597,7 +620,8 @@ class SystemOperations:
         return True
 
     def depmod(self, kernel):
-        self._run(["depmod", "-a", kernel])
+        # Generate world-readable (0644) module indexes even under the service's UMask=0077.
+        self._run(["depmod", "-a", kernel], umask=0o022)
 
     def regenerate_initramfs(self, kernel, raw, image=None):
         from .engine import regenerate_argv
