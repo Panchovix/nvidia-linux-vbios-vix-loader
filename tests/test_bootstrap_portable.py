@@ -749,6 +749,13 @@ class AfterDisableTests(unittest.TestCase):
                 self.assertEqual(calls, [(NEWER, {'dry_run': False, 'select_default': False, 'automatic': True})])
                 self.assertEqual((result['state'], result['kernel'], boot.default()), ('ready', NEWER, result['entry']))
                 self.assertEqual(self.state(boot, 'transaction.json')['previous_default'], first['entry'])
+                # The service above consumed a queue in a separate temp directory.
+                self.assertEqual(boot.worker.target_status(NEWER)['state'], 'pending')
+                (boot.root / STATE.lstrip('/') / 'pending' / f'{NEWER}.json').unlink()
+                target = boot.worker.target_status(NEWER)
+                self.assertTrue(target['ready'], target)
+                boot.choose(result['entry'], once=boot.normal)
+                self.assertEqual(boot.worker.target_status(NEWER)['state'], 'not-selected')
 
     def test_a_normal_default_chosen_by_hand_stays_through_a_kernel_update(self):
         """A rolling normal entry chosen while enabled (grub-set-default, bootctl set-default, GRUB_SAVEDEFAULT) is

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import time
 from ..limits import REGISTRY_STRING_MAX_BYTES
@@ -848,6 +849,44 @@ class Reconciler:
                 raise LifecycleError("staging cleanup refuses externally changed module bytes")
         shutil.rmtree(stage)
 
+    def _module_access(self, kernel, *, reuse=False):
+        """Recover old depmod output under the publication locks. Never chmod existing directories."""
+        directory = self.path(f"/usr/lib/modules/{token(kernel)}")
+        updates = directory / "updates"
+        warnings = []
+        for parent in (updates, updates / "vbios-override"):
+            self.trusted(parent)
+            if not parent.stat().st_mode & stat.S_IXOTH:
+                warnings.append(f"{parent} is not traversable by other users; review its permissions "
+                                "before using modinfo without root (existing directory mode preserved)")
+        # Only generated indexes, not modules.builtin, modules.order or other package files.
+        names = ("modules.dep", "modules.dep.bin", "modules.alias", "modules.alias.bin",
+                 "modules.symbols", "modules.symbols.bin", "modules.softdep", "modules.weakdep",
+                 "modules.devname", "modules.builtin.bin", "modules.builtin.alias.bin")
+        def private_indexes():
+            found = []
+            for name in names:
+                path = directory / name
+                if not path.exists() and not path.is_symlink():
+                    continue
+                self.trusted(path)
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise LifecycleError(f"unexpected depmod index: {path}")
+                if stat.S_IMODE(info.st_mode) == 0o600:
+                    found.append(name)
+            return found
+
+        restricted = private_indexes()
+        if reuse and restricted:
+            # A READY from before the child umask fix can keep old 0600 indexes indefinitely.
+            self.ops.depmod(kernel)
+            restricted = private_indexes()
+        if restricted:
+            warnings.append(f"private depmod indexes for {kernel}: {', '.join(restricted)}; "
+                            "check module discovery as an unprivileged user")
+        return warnings
+
     def _install_modules(self, journal, targets):
         directory = next(iter(targets)).parent
         self.trusted(directory, missing=True)
@@ -1428,6 +1467,11 @@ class Reconciler:
                             and self.trusted(self.path(record["path"]))
                             and self._deployment_file_matches(self.path(record["path"]), record, existing_boot_files)
                             for record in existing["deployment"])):
+                    access_warnings = self._module_access(kernel, reuse=True)
+                    if access_warnings:
+                        existing["module_access_warnings"] = access_warnings
+                    else:
+                        existing.pop("module_access_warnings", None)
                     for name in existing["module_metadata"]:
                         expected = self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}")
                         self._check_module(expected, plan["version"], kernel, primary=name == "nvidia.ko")
@@ -1517,6 +1561,7 @@ class Reconciler:
                     if target not in module_targets:
                         self._stage_write(journal, target, data)
                 self.ops.depmod(kernel)
+                access_warnings = self._module_access(kernel)
                 for name in names:
                     chosen = self.ops.selected_module(kernel, name.removesuffix(".ko"))
                     if Path(chosen).resolve() != self.path(f"/usr/lib/modules/{kernel}/updates/vbios-override/{name}").resolve():
@@ -1561,6 +1606,8 @@ class Reconciler:
                           "activation_generation": ACTIVATION_GENERATION, "module_parameters": plan["module_parameters"],
                           "generation_sha256": plan["generation_sha256"], "configuration_sha256": plan["configuration_sha256"], "base_sha256": plan["base_sha256"],
                           "deployment": deployment, "distribution_patches": distribution}
+                if access_warnings:
+                    status["module_access_warnings"] = access_warnings
                 # Keep manifests and logs; discard the large expendable working copy.
                 if config.raw.get("retain_build_tree") is not True:
                     try:

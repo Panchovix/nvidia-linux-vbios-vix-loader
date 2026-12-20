@@ -701,6 +701,7 @@ class ControllerTests(unittest.TestCase):
                                                 'loader task or an automatic rebuild is running; try again in a few '
                                                 'minutes.'])
         status = {'installed': True, 'enrolled': True, 'ready': False, 'triggers_enabled': True,
+                  'module_access_warnings': ['updates/ is not traversable'],
                   'last_attempt': {'state': 'blocked', 'finished': 0, 'error': 'matching kernel-devel missing for K'},
                   'driver_drift': {'resume': 'nvbios system post-install --source PATH --p2p-preferred'},
                   'source_fetch': {'state': 'off'}, 'runtime': {'activation_matches': None}}
@@ -714,7 +715,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result.lines[5:], [
             'Last build error: matching kernel-devel missing for K Install kernel-devel for the running kernel.',
             'The driver changed; register its source with: sudo nvbios system post-install --source PATH '
-            '--p2p-preferred', 'Source download: off', 'Loaded module parameters match the enrollment: unknown'])
+            '--p2p-preferred', 'Source download: off', 'Module access warning: updates/ is not traversable',
+            'Loaded module parameters match the enrollment: unknown'])
         c.begin('details')
         self.assertEqual(c.finish(Outcome(0, ('not json',), '')).lines,
                          ['Details failed: Unexpected error (exit code 0): The command ended without a result.'])

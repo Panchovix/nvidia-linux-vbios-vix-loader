@@ -35,6 +35,70 @@ class RuntimeStatusTests(unittest.TestCase):
         for name, value in self.parameters.items():
             atomic_write(self.module / 'parameters' / name, value.encode() + b'\n')
 
+    def test_target_kernel_distinguishes_pending_failed_and_selected_without_hardware(self):
+        from test_lifecycle import NEW
+        from nvidia_vbios.lifecycle import Reconciler, LifecycleError
+        from nvidia_vbios.bootstrap import main
+        from contextlib import redirect_stdout
+        import io
+        root = self.fixture.root
+        ops = self.fixture.ops
+        atomic_write(root / f'boot/vmlinuz-{NEW}', b'KERNEL 2')
+        atomic_write(root / f'boot/initramfs-{NEW}.img', b'NORMAL')
+        (root / f'usr/lib/modules/{NEW}').mkdir(parents=True)
+        atomic_write(root / f'boot/loader/entries/normal-{NEW}.conf',
+                     f'title Fedora\nversion {NEW}\nlinux /vmlinuz-{NEW}\ninitrd /initramfs-{NEW}.img\n'
+                     'options root=UUID=test ro quiet\n'.encode())
+        pending = root / STATE.lstrip('/') / 'pending' / f'{NEW}.json'
+        json_write(pending, {'kernel': NEW, 'action': 'add'})
+        self.assertTrue(self.worker.status()['ready'])  # K1 is still valid.
+        self.assertEqual(self.worker.target_status(NEW)['state'], 'pending')
+        ops.fault = 'build'
+        with self.assertRaisesRegex(LifecycleError, 'make failed'):
+            Reconciler(root, ops).reconcile(NEW)
+        self.assertTrue(self.worker.status()['ready'])
+        failed = self.worker.target_status(NEW)
+        self.assertFalse(failed['ready'])
+        self.assertEqual(failed['state'], 'blocked')
+        self.assertIn('make failed', failed['last_attempt']['error'])
+        ops.fault = None
+        ready = Reconciler(root, ops).reconcile(NEW)
+        self.assertFalse(self.worker.target_status(NEW)['ready'])
+        pending.unlink()
+        before = self.fixture.snapshot()
+        with patch.object(ops, 'inventory', side_effect=AssertionError("unexpected inventory")), \
+             patch.object(self.worker, '_runtime_status', side_effect=AssertionError("unexpected GPU read")), \
+             patch('nvidia_vbios.bootstrap.Bootstrap', return_value=self.worker):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(['status', '--kernel', NEW]), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual((result['ready'], result['entry'], result['selected_entry']),
+                             (True, ready['entry'], ready['entry']))
+            self.assertEqual(self.fixture.snapshot(), before)
+            ops.environment['next_entry'] = self.fixture.normal
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(['status', '--kernel', NEW]), 1)
+            ops.environment.pop('next_entry')
+            ops.environment['saved_entry'] = self.fixture.normal
+            self.assertEqual(self.worker.target_status(NEW)['state'], 'not-selected')
+            ops.environment['saved_entry'] = ready['entry']
+            atomic_write(root / f'boot/vmlinuz-{NEW}', b'CHANGED')
+            self.assertEqual(self.worker.target_status(NEW)['state'], 'stale')
+
+    def test_target_refuses_a_pending_rollback_even_if_previous_ready_is_intact(self):
+        state = self.fixture.root / STATE.lstrip('/')
+        self.assertTrue(self.worker.target_status(self.kernel)['ready'])
+        json_write(state / 'transaction.json', {'phase': 'rollback-failed'})
+        self.assertEqual(self.worker.target_status(self.kernel)['state'], 'incomplete-transaction')
+
+    def test_blocked_retry_preserving_ready_is_not_a_success_for_the_target(self):
+        state = self.fixture.root / STATE.lstrip('/')
+        json_write(state / f'attempt-{self.kernel}.json',
+                   {'state': 'blocked', 'kernel': self.kernel, 'preserved_ready': True})
+        self.assertTrue(self.worker.status()['ready'])
+        self.assertEqual(self.worker.target_status(self.kernel)['state'], 'blocked')
+
     def test_exact_loaded_module_and_parameters_match_without_claiming_effects(self):
         self.loaded()
         before = self.fixture.snapshot(); events = list(self.fixture.ops.events)

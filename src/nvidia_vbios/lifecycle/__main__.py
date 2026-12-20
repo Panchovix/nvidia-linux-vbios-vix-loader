@@ -21,7 +21,10 @@ MAX_RECONCILE_PASSES = 3
 @contextlib.contextmanager
 def _pending_lock(directory: Path, boundary: Path = Path("/")):
     """Short-lived exclusive lock serializing pending/*.json writes and cleanup."""
-    lock_path = directory / ".pending.lock"
+    # PathChanged watches pending/. Closing a writable lock there would notify
+    # the path unit even when a status pass found no events.
+    checked_path(directory, boundary)
+    lock_path = directory.parent / "pending.lock"
     checked_path(lock_path, boundary, missing=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:

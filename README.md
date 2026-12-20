@@ -351,6 +351,29 @@ expanded GPU count merely by downloading this repository.
 
 ## Kernel and driver updates
 
+**Wait for the target kernel before rebooting.** DNF4 and DNF5 now queue the build and return
+without waiting for akmods, like APT and pacman. A successful package transaction does not
+confirm a successful build. After the transaction ends, run these commands in order. Replace
+`KERNEL_RELEASE` with the full version you intend to boot (look under `/usr/lib/modules/`).
+
+```sh
+sudo systemctl start nvidia-vbios-reconcile.service
+sudo nvbios system status --kernel KERNEL_RELEASE
+```
+
+Proceed only when the check exits 0 with `ready: true` and the intended `entry` equals
+`selected_entry`. This is a disk check without GPU queries. A queued or failed build, a different
+boot selection or an outstanding one-time boot returns a nonzero exit code. Check `last_attempt`,
+`pending` and `journalctl -u nvidia-vbios-reconcile.service` for details. Without `--kernel`, status
+checks the running kernel, which may still be ready even if the new build failed.
+
+On a reused build, the loader regenerates old private depmod indexes (0600) without a driver rebuild.
+Existing directory permissions are preserved. If `module_access_warnings` lists a private `updates/`
+directory, check its ownership, ACLs and local policy before granting traversal on that directory.
+Check `modinfo -k KERNEL_RELEASE -n nvidia` without sudo afterwards. It should resolve to the managed
+module in `updates/vbios-override/`. Do not change permissions recursively. Thanks to Mabdelhafiz18
+for the DNF, depmod, MOK and queue fixes in [PR #14](https://github.com/Panchovix/nvidia-linux-vbios-vix-loader/pull/14).
+
 - **Kernel updates** are handled automatically: the package hook and a retry timer rebuild the modules and the
   boot entry for the new kernel, with the distribution's DKMS build fixes for that kernel (see step 4 of Install).
   If a build fails, the timer repeats it only after 24 hours, unless the package hook runs again or the kernel,
@@ -363,7 +386,7 @@ expanded GPU count merely by downloading this repository.
   entry in the boot menu, run `sudo nvbios system disable`, update this checkout and install it with
   `sudo ./nvbios system install --repository "$PWD"`, then follow "If you already ran `disable`" under
   [Add a GPU to an existing setup](#add-a-gpu-to-an-existing-setup) with the same files. Then
-  `sudo nvbios system reconcile` builds the new kernel; reboot when `sudo nvbios system status` shows it ready.
+  `sudo nvbios system reconcile` builds the new kernel; check that kernel with `status --kernel KERNEL_RELEASE` before rebooting.
 - **Secure Boot with sbctl or sbsign** (Arch, CachyOS and others): their hooks sign kernel images in place, both
   `/boot/vmlinuz-<pkgbase>` and the copies the loader publishes under `nvidia-vbios/`. Since 0.1.10 the loader
   compares kernel images without their signature (the certificate table, its header entry and the header checksum),
@@ -383,9 +406,9 @@ expanded GPU count merely by downloading this repository.
   Run `post-install` **before rebooting**. Until then the modules built for the previous driver take priority in
   every boot entry, including the normal one, so the NVIDIA driver will not start. If you already rebooted, run
   `post-install` from that boot; it works even while `nvidia-smi` fails.
-- **Driver updates** (package manager, experimental): nothing to run. The package hook downloads the matching
-  source, adds the distribution's DKMS build fixes as above and rebuilds during the upgrade (see Status). Check
-  `sudo nvbios system status` before rebooting: if it could not rebuild, a normal entry with the distribution's new
+- **Driver updates** (package manager, experimental): the deferred worker downloads the matching
+  source, applies the distribution's DKMS build fixes and rebuilds (see Status). Check the target as
+  above before rebooting. If it could not rebuild, a normal entry with the distribution's new
   module is the default (or the previous entry, if there is none) and `status` shows the `post-install` command.
 
 ## Add a GPU to an existing setup

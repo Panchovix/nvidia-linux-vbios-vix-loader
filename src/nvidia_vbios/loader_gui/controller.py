@@ -233,6 +233,7 @@ STRINGS = {
         'd_error': 'Last build error: {error}',
         'd_drift': 'The driver changed; register its source with: sudo {command}',
         'd_fetch': 'Source download: {state}',
+        'd_modules': 'Module access warning: {message}',
         'd_activation': 'Loaded module parameters match the enrollment: {value}',
         'hint_lock': 'Another loader task or an automatic rebuild is running; try again in a few minutes.',
         'hint_fallback': 'Several normal boot entries match this kernel: use the command line with --fallback-entry.',
@@ -474,6 +475,7 @@ STRINGS = {
         'd_error': 'Error de la última compilación: {error}',
         'd_drift': 'El driver cambió; registra su código fuente con: sudo {command}',
         'd_fetch': 'Descarga del código fuente: {state}',
+        'd_modules': 'Aviso de acceso a los módulos: {message}',
         'd_activation': 'Los parámetros del módulo cargado coinciden con la inscripción: {value}',
         'hint_lock': 'Hay otra tarea del loader o una recompilación automática en curso; vuelve a intentarlo en unos '
                      'minutos.',
@@ -1192,5 +1194,7 @@ class Controller:
         if fetch.get('state'):
             lines.append(t['d_fetch'].format(state=fetch['state']))
         runtime = status.get('runtime') or {}
+        for warning in status.get('module_access_warnings') or ():
+            lines.append(t['d_modules'].format(message=warning))
         lines.append(t['d_activation'].format(value=answer(runtime.get('activation_matches'))))
         return lines

@@ -55,7 +55,7 @@ SYSTEM_USAGE = '''usage: nvbios system COMMAND [options]
   enroll         enroll a prepared profile
   reconcile      build modules and the boot entry for a kernel
   enable         turn on automatic rebuilds after updates
-  status         show readiness and what is loaded
+  status         show running status, or check a boot target on disk with --kernel K
   disable        stop automatic rebuilds and restore the normal boot entry
   rollback       undo one install, enroll or enable transaction
   pre-install    pause automation before a manual driver change

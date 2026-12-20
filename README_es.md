@@ -360,6 +360,29 @@ amplía el límite del runtime o módulo que ya tenías instalado.
 
 ## Actualizaciones del kernel y del driver
 
+**Espera al kernel de destino antes de reiniciar.** DNF4 y DNF5 ahora encolan la compilación y
+terminan sin esperar a akmods, al igual que APT y pacman. Que termine la transacción de paquetes
+no confirma que haya terminado la compilación. Después de la transacción, ejecuta en orden estos
+comandos. Reemplaza `KERNEL_RELEASE` por la versión completa que quieres arrancar (ver `/usr/lib/modules/`).
+
+```sh
+sudo systemctl start nvidia-vbios-reconcile.service
+sudo nvbios system status --kernel KERNEL_RELEASE
+```
+
+Continúa solo si la comprobación termina con código 0, `ready: true` y la entrada esperada en
+`entry` y `selected_entry`. Es una comprobación en disco sin consultas a las GPU. Una compilación
+pendiente o fallida, otra entrada seleccionada o un arranque único pendiente dan un código distinto
+de cero. Revisa `last_attempt`, `pending` y `journalctl -u nvidia-vbios-reconcile.service`. Sin
+`--kernel`, el estado corresponde al kernel en uso, que puede seguir listo aunque falle el nuevo.
+
+Al reutilizar una compilación, el loader regenera índices privados antiguos de depmod (0600) sin
+recompilar el driver. Conserva los permisos de los directorios existentes. Si `module_access_warnings`
+indica un directorio `updates/` privado, revisa su propietario, ACL y política local antes de autorizar el
+acceso a ese directorio. Después comprueba sin sudo que `modinfo -k KERNEL_RELEASE -n nvidia` señale el
+módulo de `updates/vbios-override/`. Evita cambios recursivos de permisos. Gracias a Mabdelhafiz18 por
+las correcciones de DNF, depmod, MOK y la cola en el [PR #14](https://github.com/Panchovix/nvidia-linux-vbios-vix-loader/pull/14).
+
 - **Kernel**: automático. El hook de paquetes y un temporizador de reintento recompilan los módulos y la
   entrada de arranque para el kernel nuevo, con las correcciones de compilación del DKMS de la distribución para ese
   kernel (ver el paso 4 de Instalación). Si una compilación falla, el temporizador solo la repite después de 24 horas,
@@ -374,8 +397,8 @@ amplía el límite del runtime o módulo que ya tenías instalado.
   `sudo nvbios system disable`, actualiza este checkout e instálalo con
   `sudo ./nvbios system install --repository "$PWD"`, y sigue "Si ya ejecutaste `disable`" en
   [Agregar una GPU a una instalación existente](#agregar-una-gpu-a-una-instalación-existente) con los mismos
-  archivos. Después `sudo nvbios system reconcile` compila el kernel nuevo; reinicia cuando
-  `sudo nvbios system status` lo muestre listo.
+  archivos. Después `sudo nvbios system reconcile` compila el kernel nuevo; compruébalo con
+  `sudo nvbios system status --kernel KERNEL_RELEASE` antes de reiniciar.
 - **Secure Boot con sbctl o sbsign** (Arch, CachyOS y otras): sus hooks firman las imágenes del kernel en el mismo
   archivo, tanto `/boot/vmlinuz-<pkgbase>` como las copias que el loader publica en `nvidia-vbios/`. Desde la 0.1.10
   el loader compara las imágenes del kernel sin su firma (la tabla de certificados, su entrada en la cabecera y el
@@ -396,9 +419,9 @@ amplía el límite del runtime o módulo que ya tenías instalado.
   Ejecuta `post-install` **antes de reiniciar**. Mientras tanto, los módulos compilados para el driver anterior tienen
   prioridad en todas las entradas de arranque, incluida la normal, y el driver NVIDIA no arrancará. Si ya
   reiniciaste, ejecuta `post-install` desde ese arranque; funciona aunque `nvidia-smi` falle.
-- **Driver** (gestor de paquetes, experimental): no hay que ejecutar nada. El hook de paquetes descarga el código
-  fuente correspondiente, le agrega las correcciones de compilación del DKMS de la distribución como arriba y
-  recompila durante la actualización (ver Estado). Revisa `sudo nvbios system status` antes de reiniciar: si no pudo
+- **Driver** (gestor de paquetes, experimental): el servicio descarga el código fuente correspondiente,
+  aplica los parches de la distribución y recompila después de la transacción (ver Estado). Comprueba el
+  kernel de destino como se indica arriba antes de reiniciar. Si no pudo
   recompilar, queda como predeterminada una entrada normal con el módulo nuevo de la distribución (o la anterior, si
   no hay ninguna) y `status` muestra el comando `post-install`.
 

@@ -109,6 +109,17 @@ class CallbackTests(unittest.TestCase):
     after.assert_called_once_with(worker,'6.10',drift)
     self.assertEqual(json.loads(out.getvalue()),final)
 
+ def test_empty_queue_lock_lives_outside_watched_directory(self):
+  with tempfile.TemporaryDirectory() as temp, patch.object(cli, 'checked_path'):
+   state = Path(temp)
+   pending = state / "pending"
+   pending.mkdir()
+   seen = cli._snapshot_pending(pending)
+   self.assertEqual(seen, {})
+   self.assertFalse(cli._consume_pending(pending, seen))
+   self.assertTrue((state / "pending.lock").is_file())
+   self.assertEqual(list(pending.iterdir()), [])
+
  def test_pending_event_arriving_during_reconcile_triggers_bounded_inprocess_pass(self):
   ops=Mock(assert_transaction_idle=Mock(),platform=SimpleNamespace(package_provider='rpm'))
   worker=Mock(ops=ops)

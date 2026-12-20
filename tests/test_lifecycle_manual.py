@@ -520,6 +520,54 @@ class ModuleSignatureEnforcementTests(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    def test_reuse_regenerates_private_indexes_once_and_preserves_the_admin_directory(self):
+        case = fixtures.LifecycleTests(methodName="runTest")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        directory = case.root / f"usr/lib/modules/{fixtures.NEW}"
+        updates = directory / 'updates'
+        updates.mkdir(mode=0o700)
+        updates.chmod(0o700)
+        result = case.worker.reconcile(fixtures.NEW)
+        self.assertIn("not traversable", result["module_access_warnings"][0])
+        indexes = [directory / name for name in ('modules.dep', 'modules.dep.bin', 'modules.alias.bin')]
+        for path in indexes:
+            atomic_write(path, b'old', 0o600)
+        unrelated = directory / 'modules.order'
+        atomic_write(unrelated, b'package', 0o600)
+
+        def regenerate(kernel):
+            self.assertEqual(kernel, fixtures.NEW)
+            for path in indexes:
+                atomic_write(path, b'new', 0o644)
+
+        with patch.object(case.ops, 'depmod', side_effect=regenerate) as depmod:
+            case.worker.reconcile(fixtures.NEW, dry_run=True)
+            depmod.assert_not_called()
+            reused = case.worker.reconcile(fixtures.NEW)
+            self.assertEqual(reused['entry'], result['entry'])
+            self.assertEqual(case.ops.builds, 1)
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o644 for path in indexes))
+            self.assertEqual(unrelated.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(updates.stat().st_mode & 0o777, 0o700)
+            self.assertIn("not traversable", case.status()['module_access_warnings'][0])
+            updates.chmod(0o755)
+            self.assertNotIn('module_access_warnings', case.worker.reconcile(fixtures.NEW))
+            depmod.assert_called_once_with(fixtures.NEW)
+
+    def test_reuse_rejects_untrusted_index_before_depmod(self):
+        case = fixtures.LifecycleTests(methodName="runTest")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        ready = case.worker.reconcile(fixtures.NEW)
+        path = case.root / f"usr/lib/modules/{fixtures.NEW}/modules.dep.bin"
+        path.symlink_to(case.root / "etc/nvidia-vbios/lifecycle.json")
+        with patch.object(case.ops, 'depmod') as depmod:
+            with self.assertRaisesRegex(LifecycleError, 'untrusted'):
+                case.worker.reconcile(fixtures.NEW)
+            depmod.assert_not_called()
+        self.assertEqual(case.ops.environment['saved_entry'], ready['entry'])
+
     def test_install_modules_sets_updates_parent_0755_under_umask_0077(self):
         import os
         import test_lifecycle as fixtures

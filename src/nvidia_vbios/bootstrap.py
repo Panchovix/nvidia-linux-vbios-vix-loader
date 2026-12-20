@@ -1098,14 +1098,78 @@ class Bootstrap:
                 'module_parameters': observations, 'activation_matches': activation_matches,
                 'applied': 'unknown', 'electrical': 'unknown', 'diagnostics': diagnostics}
 
-    def _distribution_patches(self, kernel):
-        """The distribution DKMS build fixes in the prepared build for `kernel`, by name; None without any."""
+    def _prepared_details(self, kernel):
+        """Read optional build and module access diagnostics without changing runtime observations."""
         from .lifecycle.distribution_patches import summary
         try:
             prepared = self._read(STATE + f'/status-{token(kernel)}.json')
         except (LifecycleError, OSError):
-            return None
-        return summary(prepared.get('distribution_patches')) if isinstance(prepared, dict) else None
+            prepared = {}
+        if not isinstance(prepared, dict):
+            prepared = {}
+        return dict(distribution_patches=summary(prepared.get('distribution_patches')),
+                    module_access_warnings=prepared.get('module_access_warnings', []))
+
+    def target_status(self, kernel):
+        """Check a specific next boot on disk, without inventory, GPU reads or boot writes.
+
+        The running kernel's ready flag says nothing about a queued build for a newer one.
+        Read the attempt too: a blocked retry can preserve an older same-kernel READY.
+        """
+        kernel = token(kernel)
+        worker = Reconciler(self.root, self.ops)
+        fleet = self._read(STATE + '/fleet.json')
+        last = fleet.get('last_ready') or {}
+        status = self._read(STATE + f'/status-{kernel}.json')
+        attempt = self._read(STATE + f'/attempt-{kernel}.json')
+        # The reconciler resolves the current GRUB or EFI backend even when
+        # this Bootstrap instance predates enrollment.
+        env = worker.ops.grub_environment()
+        entry = status.get('entry')
+        pending = self.path(STATE + '/pending')
+        checked_path(pending, self.root, missing=True)
+        events = sorted(p.stem for p in pending.glob('*.json'))
+        result = dict(schema_version=1, ready_scope='target-boot-files-only', kernel=kernel,
+                      ready=False, entry=entry, selected_entry=env.get('saved_entry'),
+                      last_attempt=attempt, pending=events,
+                      module_access_warnings=status.get('module_access_warnings', []))
+        if self.ops.reconcile_active() or attempt.get('state') == 'running':
+            return dict(result, state='running')
+        if attempt.get('state') in ('blocked', 'driver-drift', 'fallback'):
+            return dict(result, state=attempt['state'])
+        if events:
+            return dict(result, state='pending')
+        transaction = self._read(STATE + '/transaction.json')
+        if transaction.get('phase') in ('installing', 'selecting', 'rollback-failed'):
+            return dict(result, state='incomplete-transaction')
+        if (not entry or last.get('kernel') != kernel or last.get('entry') != entry
+                or attempt.get('state') != 'ready' or attempt.get('kernel') != kernel
+                or attempt.get('marker') != 'VBIOS_READY' or attempt.get('entry') != entry
+                or fleet.get('drift') or fleet.get('boot_recovery')):
+            return dict(result, state='not-prepared')
+        if env.get('saved_entry') != entry or env.get('next_entry') or env.get('prev_saved_entry'):
+            return dict(result, state='not-selected')
+        config = load_config(self.path(CONFIG), self.root)
+        worker._check_option_variables(config, env)
+        if (config.fingerprint != status.get('configuration_sha256')
+                or self._read(BASE + '/enrolled.json').get('configuration_sha256') != config.fingerprint
+                or last.get('version') != status.get('driver')
+                or self.ops.installed_version(config.raw) != status.get('driver')
+                or not last.get('boot_files') or not worker._ready_artifacts_intact(status, kernel)):
+            return dict(result, state='stale')
+        for item in last['boot_files']:
+            path = self.path(item['path'])
+            checked_path(path, self.root)
+            if not (boot_file_matches(path, item)
+                    or worker._managed_entry_matches(path, item['sha256'], kernel, config)):
+                return dict(result, state='stale')
+        if (worker.ops.grub_environment() != env or self.ops.reconcile_active() or any(pending.glob('*.json'))
+                or self._read(STATE + '/fleet.json') != fleet
+                or self._read(STATE + '/transaction.json') != transaction
+                or self._read(STATE + f'/status-{kernel}.json') != status
+                or self._read(STATE + f'/attempt-{kernel}.json') != attempt):
+            return dict(result, state='changed-during-check')
+        return dict(result, ready=True, state='ready')
 
     def status(self, *, require_installed=False):
         installed = self._read(BASE + '/installed.json')
@@ -1139,7 +1203,7 @@ class Bootstrap:
                 'last_attempt': self._read(STATE + f'/attempt-{token(running_kernel)}.json'),
                 'driver_drift': self._read(STATE + '/fleet.json').get('drift'),
                 'source_fetch': self._read(STATE + '/source-fetch.json'),
-                'distribution_patches': self._distribution_patches(running_kernel),
+                **self._prepared_details(running_kernel),
                 'runtime': self._runtime_status(running_kernel),
                 'triggers_enabled': self.path(ENABLED).exists() and self.ops.triggers_enabled(),
                 'release': installed.get('release'), 'migration': self._read(BASE + '/migration.json'),
@@ -1159,7 +1223,10 @@ def main(argv=None):
     migrate.add_argument('--profile', type=Path, required=True, help='driver_sources/userspace/evidence/jobs JSON')
     enable = commands.add_parser('enable'); enable.add_argument('--kernel', required=True)
     enable.add_argument('--provider', choices=tuple(ACTION_TARGETS))
-    commands.add_parser('status'); commands.add_parser('disable')
+    status = commands.add_parser('status')
+    status.add_argument('--kernel', help='check a specific boot target on disk without querying GPUs; '
+                        'exit 1 unless ready and selected')
+    commands.add_parser('disable')
     rollback = commands.add_parser('rollback'); rollback.add_argument('transaction_id')
     for command in (install, enroll, migrate, enable, rollback):
         command.add_argument('--dry-run', action='store_true')
@@ -1180,6 +1247,10 @@ def main(argv=None):
             elif args.action == 'enable': result = worker.enable(args.kernel, dry_run=args.dry_run, provider=args.provider)
             elif args.action == 'disable': result = worker.disable(dry_run=args.dry_run)
             elif args.action == 'rollback': result = worker.rollback(args.transaction_id, dry_run=args.dry_run)
+            elif args.kernel is not None:
+                result = worker.target_status(args.kernel)
+                print(json.dumps(result, indent=2, sort_keys=True))
+                return 0 if result['ready'] else 1
             else: result = worker.status()
         print(json.dumps(result, indent=2, sort_keys=True)); return 0
     except (LifecycleError, OSError, ValueError, KeyError) as exc:
